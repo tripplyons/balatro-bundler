@@ -2,7 +2,24 @@
 -- A LOVE error that escapes to boot.lua's xpcall skips its error handler (see
 -- lovejs_patches.py), so run each frame under our own xpcall and switch to the
 -- game's error screen the way boot.lua would.
+local function require_optional(mod, path)
+	if package.loaded[mod] ~= nil or package.preload[mod] ~= nil then
+		return require(mod)
+	end
+	if love and love.filesystem and love.filesystem.getInfo then
+		if not love.filesystem.getInfo(path) then return nil end
+		return require(mod)
+	end
+	local ok, res = pcall(require, mod)
+	if ok then return res end
+	if type(res) == "string" and res:find("module '" .. mod .. "' not found", 1, true) then
+		return nil
+	end
+	error(res, 0)
+end
+require_optional("lovely_bake.load_shims", "lovely_bake/load_shims.lua")
 require("lovely_bake.perf_shims") -- per-frame CPU shims, see perf_shims.lua
+require_optional("lovely_bake.render_shims", "lovely_bake/render_shims.lua")
 local game_run = love.run
 if not game_run then return end
 love.run = function(...)

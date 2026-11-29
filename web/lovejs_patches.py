@@ -11,11 +11,14 @@
    lua_State.errorJmp at +112, lua_longjmp.b at +4, lua_longjmp.status at +160.
    The exception text goes to /tmp/love_cxx_error, where compat51.lua's
    pcall/xpcall wrappers pick it up as the error message.
-2. Saves: expose FS.syncfs as Module.syncSaves so the page can flush saves.
-   When IndexedDB is missing or fails (some in-app viewers, such as Kiwix,
-   may not offer it), keep saves in localStorage instead; with no storage at
-   all, the game still starts and calls Module.noSaveStorage(). Stock love.js
-   stops loading for good when the first save sync fails.
+2. Saves: expose FS.syncfs as Module.syncSaves so the page can flush saves,
+   and track writes under /home/web_user/love via FS.trackingDelegate /
+   FS.mkdir / FS.truncate so Module.savesDirty() lets periodic syncs skip
+   IndexedDB when nothing changed. When IndexedDB is missing or fails (some
+   in-app viewers, such as Kiwix, may not offer it), keep saves in localStorage
+   instead; with no storage at all, the game still starts and calls
+   Module.noSaveStorage(). Stock love.js stops loading for good when the first
+   save sync fails.
    Also expose Module.heapBytes() (current wasm memory size) for debugging.
 3. OpenAL. Emscripten's alSourcePlayv / alSourcePausev / alSourceStopv pass
    the source id to AL.setSourceState, which expects the source object, so
@@ -23,6 +26,12 @@
    calls alSourceStopv from love.audio.stop(), which the game's error handler
    runs, so any Lua error ended on love.js's fatal "Uncaught TypeError" page
    instead of the game's crash screen. Look the source up first.
+4. WebGL client vertex attrib fast path. Emscripten's glDrawArrays /
+   glDrawElements call GL.preDrawHandleClientVertexAttribBindings on every draw,
+   which loops 0..maxVertexAttribs-1 even when all enabled attributes use VBOs.
+   Track an O(1) clientAttribCount on each WebGL context and skip pre/post draw
+   client-attrib handling when it is 0. Also hoist the per-call
+   vertexAttribPointerAdaptor closure.
 """
 import re
 
@@ -51,6 +60,98 @@ idbSync(mount,populate,function(err){if(err&&populate){Module["printErr"]("Index
 '''
 
 
+SAVE_DIRTY = (
+    '(function(){var saveRev=0,syncedRev=0;'
+    'function markSave(p){if(typeof p!=="string")return;var r=PATH_FS.resolve(FS.cwd(),p);'
+    'if(r==="/home/web_user/love"||r.indexOf("/home/web_user/love/")===0)saveRev++}'
+    'var td=FS.trackingDelegate,pw=td["onWriteToFile"],pd=td["onDeletePath"],pm=td["onMovePath"],po=td["onOpenFile"];'
+    'td["onWriteToFile"]=function(p){markSave(p);if(pw)pw(p)};'
+    'td["onDeletePath"]=function(p){markSave(p);if(pd)pd(p)};'
+    'td["onMovePath"]=function(a,b){markSave(a);markSave(b);if(pm)pm(a,b)};'
+    'td["onOpenFile"]=function(p,f){if(f&FS.tracking.openFlags.WRITE)markSave(p);if(po)po(p,f)};'
+    'var rawMkdir=FS.mkdir;FS.mkdir=function(p,m){var r=rawMkdir.apply(FS,arguments);markSave(p);return r};'
+    'var rawTrunc=FS.truncate;FS.truncate=function(p,l){var r=rawTrunc.apply(FS,arguments);'
+    'markSave(typeof p==="string"?p:(p&&FS.getPath(p)));return r};'
+    'Module["_resetSaveDirty"]=function(){syncedRev=saveRev};'
+    'Module["savesDirty"]=function(){return saveRev!==syncedRev};'
+    'Module["syncSaves"]=function(cb,onlyIfDirty){'
+    'if(onlyIfDirty&&saveRev===syncedRev){if(cb)cb(null);return}'
+    'var rev=saveRev;FS.syncfs(false,function(e){if(!e)syncedRev=rev;if(cb)cb(e);else if(e)Module["printErr"](e)})};'
+    'Module["heapBytes"]=function(){return buffer.byteLength}'
+    '})();'
+)
+
+_GL_CLIENT_ATTRIB_PATCHES = [
+    (
+        "context.clientBuffers init",
+        "context.clientBuffers=[];",
+        "context.clientBuffers=[];context.clientAttribCount=0;",
+    ),
+    (
+        "_emscripten_glDisableVertexAttribArray",
+        "function _emscripten_glDisableVertexAttribArray(index){"
+        "var cb=GL.currentContext.clientBuffers[index];cb.enabled=false;GLctx.disableVertexAttribArray(index)}",
+        "function _emscripten_glDisableVertexAttribArray(index){"
+        "var ctx=GL.currentContext,cb=ctx.clientBuffers[index];"
+        "if(cb.enabled&&cb.clientside)ctx.clientAttribCount--;"
+        "cb.enabled=false;GLctx.disableVertexAttribArray(index)}",
+    ),
+    (
+        "_emscripten_glEnableVertexAttribArray",
+        "function _emscripten_glEnableVertexAttribArray(index){"
+        "var cb=GL.currentContext.clientBuffers[index];cb.enabled=true;GLctx.enableVertexAttribArray(index)}",
+        "function _emscripten_glEnableVertexAttribArray(index){"
+        "var ctx=GL.currentContext,cb=ctx.clientBuffers[index];"
+        "if(!cb.enabled&&cb.clientside)ctx.clientAttribCount++;"
+        "cb.enabled=true;GLctx.enableVertexAttribArray(index)}",
+    ),
+    (
+        "_emscripten_glVertexAttribPointer",
+        "function _emscripten_glVertexAttribPointer(index,size,type,normalized,stride,ptr){"
+        "var cb=GL.currentContext.clientBuffers[index];"
+        "if(!GLctx.currentArrayBufferBinding){"
+        "cb.size=size;cb.type=type;cb.normalized=normalized;cb.stride=stride;cb.ptr=ptr;cb.clientside=true;"
+        "cb.vertexAttribPointerAdaptor=function(index,size,type,normalized,stride,ptr){"
+        "this.vertexAttribPointer(index,size,type,normalized,stride,ptr)};return}"
+        "cb.clientside=false;GLctx.vertexAttribPointer(index,size,type,!!normalized,stride,ptr)}",
+        "function _glVertexAttribPointerAdaptor(index,size,type,normalized,stride,ptr){"
+        "this.vertexAttribPointer(index,size,type,normalized,stride,ptr)}"
+        "function _emscripten_glVertexAttribPointer(index,size,type,normalized,stride,ptr){"
+        "var ctx=GL.currentContext,cb=ctx.clientBuffers[index];"
+        "if(!GLctx.currentArrayBufferBinding){"
+        "cb.size=size;cb.type=type;cb.normalized=normalized;cb.stride=stride;cb.ptr=ptr;"
+        "if(!cb.clientside){cb.clientside=true;if(cb.enabled)ctx.clientAttribCount++}"
+        "cb.vertexAttribPointerAdaptor=_glVertexAttribPointerAdaptor;return}"
+        "if(cb.clientside){cb.clientside=false;if(cb.enabled)ctx.clientAttribCount--}"
+        "GLctx.vertexAttribPointer(index,size,type,!!normalized,stride,ptr)}",
+    ),
+    (
+        "_emscripten_glDrawArrays",
+        "function _emscripten_glDrawArrays(mode,first,count){"
+        "GL.preDrawHandleClientVertexAttribBindings(first+count);"
+        "GLctx.drawArrays(mode,first,count);"
+        "GL.postDrawHandleClientVertexAttribBindings()}",
+        "function _emscripten_glDrawArrays(mode,first,count){"
+        "if(GL.currentContext.clientAttribCount){"
+        "GL.preDrawHandleClientVertexAttribBindings(first+count);"
+        "GLctx.drawArrays(mode,first,count);"
+        "GL.postDrawHandleClientVertexAttribBindings()}"
+        "else{GLctx.drawArrays(mode,first,count)}}",
+    ),
+    (
+        "_emscripten_glDrawElements",
+        "GL.preDrawHandleClientVertexAttribBindings(count);"
+        "GLctx.drawElements(mode,count,type,indices);"
+        "GL.postDrawHandleClientVertexAttribBindings(count);",
+        "if(GL.currentContext.clientAttribCount){"
+        "GL.preDrawHandleClientVertexAttribBindings(count);"
+        "GLctx.drawElements(mode,count,type,indices);"
+        "GL.postDrawHandleClientVertexAttribBindings(count)}"
+        "else{GLctx.drawElements(mode,count,type,indices)}",
+    ),
+]
+
+
 _AL_MULTI = re.compile(r"AL\.setSourceState\(((?:HEAP32|GROWABLE_HEAP_I32\(\))\[pSourceIds\+i\*4>>2\]),")
 
 
@@ -70,12 +171,19 @@ def patch(text: str, main: bool) -> str:
         old = 'FS.syncfs(true,function(err){if(err){Module["printErr"](err)}else{Module.removeRunDependency("IDBFS_sync")}})'
         if old not in text:
             raise SystemExit("love.js layout changed: startup save sync not found")
-        text = text.replace(old, 'FS.syncfs(true,function(err){if(err){Module["printErr"](err)}Module.removeRunDependency("IDBFS_sync")})', 1)
+        text = text.replace(
+            old,
+            SAVE_DIRTY
+            + 'FS.syncfs(true,function(err){if(err){Module["printErr"](err)}'
+            'if(Module["_resetSaveDirty"])Module["_resetSaveDirty"]();'
+            'Module.removeRunDependency("IDBFS_sync")})',
+            1,
+        )
         hook = 'window.addEventListener("beforeunload",'
         if hook not in text:
             raise SystemExit("love.js layout changed: save sync hook not found")
-        text = text.replace(
-            hook,
-            'Module["syncSaves"]=function(cb){FS.syncfs(false,cb||function(e){if(e)Module["printErr"](e)})};'
-            'Module["heapBytes"]=function(){return buffer.byteLength};' + hook, 1)
+        for label, src, dst in _GL_CLIENT_ATTRIB_PATCHES:
+            if src not in text:
+                raise SystemExit(f"love.js layout changed: {label} not found")
+            text = text.replace(src, dst, 1)
     return text

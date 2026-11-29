@@ -1,4 +1,93 @@
-# Benchmark results: before and after
+# Web bundle benchmark results
+
+## November 28 startup, rendering, and scoring
+
+Three interleaved pairs compared commit `0021288` with the optimized build on
+an Apple M3 Max. Both ran in headless Chromium 156.0.8078.4 with Playwright
+1.64.0 and ANGLE Metal at 844×390 CSS pixels, DPR 2. The service worker served
+every measured load. All six runs played the same seeded hand and reported
+15 chips. These measurements apply to this Mac and browser.
+
+The table gives the median across three loads per build and the sample
+standard deviation (SD) across those loads. For a p95 row, each sample is
+one load's 95th percentile frame. With this small sample we use twice the
+larger of the before and after SDs as a noise threshold.
+
+| Metric | Before | SD | After | SD |
+| --- | ---: | ---: | ---: | ---: |
+| Navigation to menu buttons (ms) | 20,159.00 | 51.49 | 19,180.10 | 3.32 |
+| Game initialization, `love.load` (ms) | 1,739.96 | 31.82 | 800.67 | 6.72 |
+| Menu CPU, median (ms) | 2.78 | 0.27 | 2.72 | 0.22 |
+| Menu CPU, p95 (ms) | 3.28 | 0.13 | 3.32 | 0.18 |
+| Menu interval, median (ms) | 16.67 | 0.01 | 16.66 | 0.00 |
+| Menu interval, p95 (ms) | 17.04 | 0.32 | 16.88 | 0.45 |
+| Round CPU, median (ms) | 6.45 | 0.28 | 5.60 | 0.10 |
+| Round CPU, p95 (ms) | 10.45 | 0.59 | 7.59 | 0.11 |
+| Round update, median (ms) | 3.23 | 0.16 | 2.78 | 0.06 |
+| Round draw, median (ms) | 3.04 | 0.11 | 2.69 | 0.02 |
+| Round interval, median (ms) | 27.51 | 1.84 | 23.88 | 0.61 |
+| Round interval, p95 (ms) | 28.87 | 1.90 | 25.26 | 0.47 |
+| Round draw calls per frame | 191 | 0 | 98 | 0 |
+| Round shader switches per frame | 76 | 0 | 13 | 0 |
+| Round canvas switches per frame | 4 | 0 | 2 | 0 |
+| Scoring CPU, median (ms) | 6.55 | 0.26 | 5.86 | 0.09 |
+| Scoring CPU, p95 (ms) | 23.13 | 0.52 | 9.31 | 0.41 |
+| Scoring interval, median (ms) | 22.23 | 0.38 | 21.82 | 0.31 |
+| Scoring interval, p95 (ms) | 26.06 | 1.69 | 24.68 | 0.44 |
+| Peak Wasm heap (MiB) | 256 | 0 | 256 | 0 |
+| Round Lua heap peak (MiB) | 25.30 | 0.76 | 21.48 | 0.09 |
+| Round texture memory (MiB) | 79.20 | 0.00 | 64.87 | 0.00 |
+
+Initialization fell by 939 ms (54%). The loader made 44 audio sources
+instead of 124, loaded one font instead of nine, and created 135 images
+instead of 235 before the menu. Median time inside those calls fell from
+724 to 213 ms for audio, 322 to 3 ms for fonts, and 285 to 163 ms for
+images. These timings can overlap with other loader work. The benchmark
+`game.data` grew by 0.83 MiB (1.2%) with the new shims and stored media
+entries. A first network download was outside the measurement window.
+
+Round frames used 93 fewer draw calls and 63 fewer shader switches.
+The scoring CPU p95 fell by 13.82 ms (60%). Both the scoring improvement and
+the initialization improvement exceeded twice the larger SD. The round
+frame interval improved in each pair, but its median difference (3.63 ms)
+fell just below the 3.68 ms threshold. The 0.04 ms increase in menu CPU
+p95 was also within the measured variation.
+
+### Gameplay checks
+
+All five Lua checks and the build-transform checks passed. The browser
+self-test selected the small blind, played five cards, and finished the hand
+with 108 chips. All seven scenarios passed in 258 seconds, including all 41
+booster packs and the deliberate crash-screen test.
+
+### Reproduce the comparison
+
+Run these commands from the project root with the local game archive in
+`dist/`. Each invocation primes the service worker, plays one warm-up from a
+new profile, then measures one load. The A/B pair runs three times in order.
+Both builds use 1x textures, the same seeded hand, and the normal splash and
+menu delays.
+
+```sh
+ab=$(mktemp -d)
+mkdir "$ab/base"
+git archive 0021288 web | tar -x -C "$ab/base"
+cfg="BENCH_CFG={settle=2.0,window=10.0,play_window=8.0} require('bench')"
+for side in A B; do
+  builder=web/build_pwa.py
+  if [ "$side" = A ]; then builder="$ab/base/web/build_pwa.py"; fi
+  python3 "$builder" --love "$PWD/dist/Balatro-modded.love" --out "$ab/$side" \
+    --extra-lua tests/bench/bench.lua --append-main "$cfg"
+done
+for pair in 1 2 3; do
+  for side in A B; do
+    uv run --with playwright==1.64.0 python tests/bench/run_bench.py \
+      --web "$ab/$side" --runs 1 --gpu metal --json "$ab/$side$pair.json"
+  done
+done
+```
+
+## November 27 baseline and first optimizations
 
 Measured on 2026-11-27 with `tests/bench/run_bench.py`. The second run of the
 A/B below repeats the first with per-frame draw statistics added; the code
@@ -6,7 +95,7 @@ under test did not change between them.
 
 - A (before): the code installed in `~/Library/Application Support/Balatro/mobile-bundle`
   before this work, built with its own `web/build_pwa.py`.
-- B (after): the final code in this folder.
+- B (after): the code later committed as `0021288`.
 
 Both use the same `dist/Balatro-modded.love` (the same mods) and the same
 `tests/bench/bench.lua` hook.
@@ -19,7 +108,7 @@ iPhone runs the same wasm more slowly. GPU-bound numbers (frame intervals when
 the CPU work is below them) depend on the GPU and WebGL implementation, and
 can differ a lot in iPhone Safari.
 
-## Commands
+### Commands
 
 ```sh
 CFG="BENCH_CFG={settle=2.0,window=10.0,play_window=8.0}"
@@ -47,7 +136,7 @@ done; done
 profile, so B's profile starts at 1x textures and A's at 2x, as a new player's
 would.
 
-## Results
+### Results
 
 Median and standard deviation of 6 loads each.
 
@@ -85,7 +174,7 @@ The first A/B run (before the draw statistics were added) gave the same
 picture: round interval 22.9 vs 27.0 ms, round CPU work 22.8 vs 6.5 ms, peak
 heap 631 vs 256 MB.
 
-## What got better
+### What got better
 
 - Peak wasm heap: 634 to 256 MB. 256 MB is the initial wasm memory, so the
   heap never grows. Causes: `build_pwa.py` no longer copies `game.data` into
@@ -95,9 +184,9 @@ heap 631 vs 256 MB.
 - `love.load`: 0.8 s shorter, from the 1x textures. Load to the main menu is
   0.8 s shorter; the splash and the fixed menu delay are unchanged.
 
-## What got worse, and why
+### What got worse, and why
 
-### Round frame interval
+#### Round frame interval
 
 The round frame interval went from 23.0 to 27.0 ms median (43 to 37 frames
 per second in this headless browser). B does not draw more: both builds make
@@ -168,7 +257,7 @@ python3 web/build_pwa.py --love dist/Balatro-modded.love --out /tmp/claude-501/i
   --append-main "BENCH_CFG={settle=2.0,window=10.0,play_window=8.0,spin_ms=8} require('bench')"
 ```
 
-### Scoring frame CPU work p95
+#### Scoring frame CPU work p95
 
 22.9 to 25.1 ms. Per load, B gave 22.5-25.7 ms. These few long frames come
 from HandyBalatro's scoring GC budget (the user chose not to change the mod),

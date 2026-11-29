@@ -122,7 +122,7 @@ In `web/`:
 | WebGL 1 limits | Images whose sides are not powers of two load without mipmaps; `int` loop bounds in shaders become `const`. `shader_fixes.py` bounds `while` loops and makes integer literals float in mod shaders, so all mod shaders compile |
 | iOS closes pages that use too much memory | New profiles start with 1x textures (Options > Graphics > Pixel Smoothing switches to 2x; a saved choice wins). `build_pwa.py` stops love.js from copying `game.data` (71 MB) into the wasm heap |
 | Round frames spent most of their time in Lua | `runtime/perf_shims.lua` reuses text objects and caches one repeated unlock check (see Performance) |
-| iOS skips the unload event, so saves could be lost | The page writes saves to IndexedDB every 5 seconds and when it is hidden |
+| iOS skips the unload event, so saves could be lost | The page flushes changed saves every 5 seconds and requests a flush when it is hidden |
 | love.js shows an alert for every LÖVE error, even caught ones | The page logs those to the console instead |
 | love.js stops loading if IndexedDB is missing | `lovejs_patches.py` falls back to localStorage, then to memory only |
 
@@ -142,49 +142,34 @@ Known limits of the web app:
 
 ### Performance
 
-`web/runtime/perf_shims.lua` cuts the Lua work in a round:
+The web build starts the English profile with one font and loads other fonts
+and unused deck art on demand. The sound manager creates sources when the
+game requests them. Textures, audio, and fonts still ship in the offline bundle.
 
-- smods recalculates the blind panel on every frame, and each recalculation
-  made three new `love.graphics.newText` objects, at 1.4-8 ms each in
-  love.js. The shim reuses each text node's previous `Text` object with
-  `Text:set`, which draws the same text.
-- smods checks the `min_hand_size` unlock on every frame. The shim reruns
-  that check when its inputs change, or at least every 0.5 s, so an unlock
-  can come up to 0.5 s late. Other unlock checks run as before.
-- Faster paths for `string.format` and `copy_table` return the same results
-  as the code they replace.
+During a round, the renderer batches ordinary text, skips redundant shader
+changes, and draws the last screen effect directly to the screen when
+antialiasing does not need a separate canvas. The Lua runtime reuses text
+objects, caches repeated enhancement lookups, and stops incremental garbage
+collection when a cycle completes. The existing `min_hand_size` unlock check
+can take up to 0.5 seconds to report an unlock.
 
-The game keeps its default settings: the splash and the menu delay are
-unchanged, so most of the time to the main menu is the splash.
-
-Before and after, measured with `tests/bench/run_bench.py` (median of 6 loads
-each, 844x390 at pixel ratio 2). Full table and commands are in
-`tests/bench/RESULTS.md`.
+Three alternating before-and-after pairs on an M3 Max produced the following
+medians in headless Chromium 156 with ANGLE Metal at 844×390 CSS pixels and
+pixel ratio 2. The baseline is commit `0021288`.
 
 | Metric | Before | After |
-| --- | --- | --- |
-| Load to main menu | 20.8 s | 20.0 s |
-| `love.load` | 2.45 s | 1.66 s |
-| Menu frame CPU work, median / p95 | 2.7 / 3.1 ms | 2.6 / 3.0 ms |
-| Round frame CPU work, median / p95 | 22.9 / 23.3 ms | 6.5 / 10.9 ms |
-| Scoring frame CPU work, median | 21.8 ms | 6.7 ms |
-| Round frame interval, median | 23.0 ms | 27.0 ms |
-| Peak wasm heap | 634 MB | 256 MB |
+| --- | ---: | ---: |
+| Game initialization | 1.74 s | 0.80 s |
+| Navigation to menu buttons | 20.16 s | 19.18 s |
+| Round draw calls per frame | 191 | 98 |
+| Round shader switches per frame | 76 | 13 |
+| Round CPU work, median | 6.45 ms | 5.60 ms |
+| Scoring CPU work, p95 | 23.13 ms | 9.31 ms |
+| Peak Wasm heap | 256 MiB | 256 MiB |
 
-The round frame interval got longer even though the CPU work fell, and both
-builds make the same 191 draw calls per round frame. Chromium spends about
-21 ms per round frame outside the page's main thread. When the main thread
-takes more than about 9 ms, as before, Chromium overlaps the two. When it
-takes 6.5 ms, as now, Chromium usually waits for the previous frame to be
-drawn before it starts the next one, so the two add up to 27 ms. Adding 3 ms
-of busy work per frame brings the interval back to 22.4 ms, which shows the
-cause, but wastes CPU time, so it was not added. `tests/bench/RESULTS.md`
-has the measurements.
-
-All of these numbers come from headless Chromium 156 on an M3 Max Mac (ANGLE
-on Metal), not from an iPhone. Load time, Lua frame work and heap size carry
-over roughly in proportion; an iPhone runs the same wasm more slowly. Frame
-intervals depend on the GPU and can differ a lot in iPhone Safari.
+The benchmark archive grew by 0.83 MiB. The normal splash and menu delays
+account for most of the 19.18 seconds to the menu. iPhone Safari timing
+remains unmeasured. [Full results and reproduction commands](tests/bench/RESULTS.md)
 
 ### Tests
 
@@ -199,7 +184,10 @@ Unit tests (seconds):
 ```sh
 luajit tests/bit_check.lua web/runtime/compat51.lua
 luajit tests/coop_check.lua
-luajit tests/bench/perf_shims_check.lua     # prints PERF SHIMS OK
+luajit tests/bench/perf_shims_check.lua
+luajit tests/bench/load_shims_check.lua
+luajit tests/bench/render_shims_check.lua
+python3 tests/bench/build_transforms_check.py  # also requires Node.js and the local .love
 ```
 
 Test builds skip the game's start-up waits by default. The runners below add

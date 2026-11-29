@@ -324,17 +324,19 @@ Module.canvas.addEventListener("webglcontextlost", function (e) {
 });
 
 // Saves live in IndexedDB. love.js only flushes them on page unload, which iOS
-// skips when it closes a home-screen app, so flush regularly and on hide.
+// skips when it closes a home-screen app, so flush regularly when dirty and
+// unconditionally on hide/pagehide.
 (function () {
   var busy = false;
-  function sync() {
+  function sync(force) {
     if (busy || typeof Module.syncSaves !== "function") return;
+    if (!force && typeof Module.savesDirty === "function" && !Module.savesDirty()) return;
     busy = true;
     Module.syncSaves(function (err) { busy = false; if (err) console.error("save sync", err); });
   }
-  setInterval(sync, 5000);
-  document.addEventListener("visibilitychange", function () { if (document.hidden) sync(); });
-  window.addEventListener("pagehide", sync);
+  setInterval(function () { sync(false); }, 5000);
+  document.addEventListener("visibilitychange", function () { if (document.hidden) sync(true); });
+  window.addEventListener("pagehide", function () { sync(true); });
 })();
 
 function loadScript(src) {

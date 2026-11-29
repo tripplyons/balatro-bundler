@@ -57,6 +57,54 @@ def fix_glsl(text: str) -> tuple[str, int]:
     return text, fixed
 
 
+_STORED_EXTS = (".png", ".ogg", ".mp3")
+
+# engine/sound_manager.lua preloads all 80 resources/sounds/*.ogg synchronously
+# on startup (473 ms inside love.load under coop_threads.lua), then MODULATE()
+# immediately releases every non-playing source and RESTART_MUSIC() replaces
+# all music sources on frame 1. Keep SOURCES[sound_code] = {} so RESTART_MUSIC,
+# AMBIENT, and PLAY_SOUND find every key and create sources on demand.
+_SOUND_PRELOAD = re.compile(
+    r"for _, filename in ipairs\(sound_files\) do\r?\n"
+    r"[ \t]*local extension = string\.sub\(filename, -4\)\r?\n"
+    r"[ \t]*for i = 1, 1 do\r?\n"
+    r"[ \t]*if extension == '\.ogg' then\r?\n"
+    r"[ \t]*LOAD_CHANNEL:push\('audio file - '\.\.filename\)\r?\n"
+    r"[ \t]*local sound_code = string\.sub\(filename, 1, -5\)\r?\n"
+    r"[ \t]*local s = \{\r?\n"
+    r"[ \t]*sound = love\.audio\.newSource\(\"resources/sounds/\"\.\.filename,string\.find\(sound_code,'music'\) and \"stream\" or 'static'\),\r?\n"
+    r"[ \t]*filepath = \"resources/sounds/\"\.\.filename\r?\n"
+    r"[ \t]*\}\r?\n"
+    r"[ \t]*SOURCES\[sound_code\] = \{\}\r?\n"
+    r"[ \t]*table\.insert\(SOURCES\[sound_code\], s\)\r?\n"
+    r"[ \t]*s\.sound_code = sound_code\r?\n"
+    r"[ \t]*s\.sound:setVolume\(0\)\r?\n"
+    r"[ \t]*love\.audio\.play\(s\.sound\)\r?\n"
+    r"[ \t]*s\.sound:stop\(\)\r?\n"
+    r"[ \t]*end\r?\n"
+    r"[ \t]*end\r?\n"
+    r"[ \t]*end"
+)
+
+_SOUND_PRELOAD_REPL = (
+    "for _, filename in ipairs(sound_files) do\n"
+    "    local extension = string.sub(filename, -4)\n"
+    "    if extension == '.ogg' then\n"
+    "        local sound_code = string.sub(filename, 1, -5)\n"
+    "        SOURCES[sound_code] = {}\n"
+    "    end\n"
+    "end"
+)
+
+
+def patch_sound_manager(text: str) -> str:
+    new, n = _SOUND_PRELOAD.subn(_SOUND_PRELOAD_REPL, text)
+    if n != 1:
+        log(f"audio: found {n} standard preload loops, keeping the bundled sound manager")
+        return text
+    return new
+
+
 def convert_love(src: Path, skip_unsupported: bool, threads: bool) -> tuple[bytes, list[str]]:
     out = io.BytesIO()
     problems, changed = [], 0
@@ -84,6 +132,8 @@ def convert_love(src: Path, skip_unsupported: bool, threads: bool) -> tuple[byte
                     new = COMPAT_LINE + new + LATE_LINE
                 elif name == "conf.lua":
                     new += (RUNTIME / "web_conf.lua").read_text()
+                elif name == "engine/sound_manager.lua":
+                    new = patch_sound_manager(new)
                 data = new.encode("utf-8", errors="surrogateescape")
             elif name.endswith((".fs", ".vs", ".glsl")):
                 orig = data.decode("utf-8", errors="surrogateescape")
@@ -99,8 +149,12 @@ def convert_love(src: Path, skip_unsupported: bool, threads: bool) -> tuple[byte
             if name == "lovely_bake/thread_boot.lua":
                 data = (RUNTIME / "thread_boot.lua").read_bytes()
             zi = zipfile.ZipInfo(name, date_time=info.date_time)
-            zi.compress_type = zipfile.ZIP_DEFLATED if name.endswith(".lua") else info.compress_type
-            zout.writestr(zi, data, compresslevel=6)
+            if name.lower().endswith(_STORED_EXTS):
+                zi.compress_type = zipfile.ZIP_STORED
+                zout.writestr(zi, data)
+            else:
+                zi.compress_type = zipfile.ZIP_DEFLATED if name.endswith(".lua") else info.compress_type
+                zout.writestr(zi, data, compresslevel=6)
         # Fixed timestamps keep the output, and so the version hash, the same
         # for the same input. A new hash makes phones download everything again.
         def add(name, data):
