@@ -1,0 +1,2 @@
+love.js build files from https://github.com/Davidobot/love.js (master, May 2024, LÖVE 11.5).
+MIT license, see LICENSE.

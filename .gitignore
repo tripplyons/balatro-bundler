@@ -1,0 +1,14 @@
+# Build output: contains Balatro's game files and assets, which must not be published
+dist/
+
+# Downloaded tool binaries (zimcheck, kiwix-serve)
+tests/zim/.tools/
+
+# Local logs and caches
+logs/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Agent marker folders
+.claude/

@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Balatro">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<title>Balatro</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none;
+    touch-action: none; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent; }
+  #canvas { position: fixed; left: 0; top: 0; width: 100vw !important; height: 100vh !important;
+    display: block; outline: none; visibility: hidden; }
+  #status { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    color: #ccc; font: 16px -apple-system, system-ui, sans-serif; text-align: center; padding: 2em;
+    white-space: pre-line; }
+  #status.error { color: #f88; }
+  #canvas { touch-action: none; }
+  /* Full screen button: small, see-through, inside the safe area (notch, home bar).
+     Top left, over the game's display-only blind and score panel. The top-right
+     corner is not free: on 16:9 screens (667x375) the Sell tab of a selected
+     consumable reaches under it. tests/zim/check_fullscreen.py (probe-layout)
+     checks the button against every card, card area, and game button. */
+  #fsbtn { position: fixed; z-index: 10; top: calc(env(safe-area-inset-top, 0px) + 6px);
+    left: calc(env(safe-area-inset-left, 0px) + 6px); width: 32px; height: 32px; padding: 5px; margin: 0;
+    border: 0; border-radius: 7px; background: rgba(0, 0, 0, .4); color: #fff; opacity: .55;
+    cursor: pointer; touch-action: manipulation; }
+  #fsbtn[hidden], #fshint[hidden] { display: none; }
+  #fsbtn:hover { opacity: .9; }
+  #fsbtn svg { display: block; width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2.4;
+    stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+  #fshint { position: fixed; z-index: 10; left: 50%; transform: translateX(-50%); max-width: 90vw;
+    top: calc(env(safe-area-inset-top, 0px) + 46px); padding: 8px 12px; border-radius: 8px;
+    background: rgba(0, 0, 0, .8); color: #fff; font: 14px -apple-system, system-ui, sans-serif;
+    text-align: center; pointer-events: none; }
+  /* Scroll fallback, used where the Fullscreen API is missing or refused: a strip
+     above the game makes the page one strip taller than the window. Swiping the
+     strip up scrolls the page, and Safari and Kiwix then hide their bars. The
+     game below fills exactly the window height (--game-h), and the canvas keeps
+     touch-action: none, so card drags never scroll the page. */
+  #fsstrip { display: none; }
+  html.fs-scroll { height: auto; overflow-x: hidden; overflow-y: auto; scroll-snap-type: y mandatory;
+    scrollbar-width: none; touch-action: pan-y; }
+  html.fs-scroll::-webkit-scrollbar { display: none; }
+  html.fs-scroll body { height: auto; overflow: visible; touch-action: pan-y;
+    min-height: calc(var(--strip-h) + var(--game-h)); }
+  html.fs-scroll #fsstrip { display: flex; position: absolute; left: 0; top: 0; right: 0; height: var(--strip-h);
+    align-items: center; justify-content: center; gap: 8px; box-sizing: border-box;
+    padding: 0 calc(env(safe-area-inset-right, 0px) + 46px) 0 calc(env(safe-area-inset-left, 0px) + 46px);
+    background: #111; color: #999; font: 13px -apple-system, system-ui, sans-serif; touch-action: pan-y;
+    scroll-snap-align: start; cursor: pointer; }
+  html.fs-scroll #fsstrip svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
+    stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+  html.fs-scroll #canvas { position: absolute; top: var(--strip-h); width: 100% !important;
+    height: var(--game-h) !important; scroll-snap-align: start; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+<div id="status">Loading…</div>
+<div id="fsstrip"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6"/></svg><span>Swipe up here to hide the bars</span></div>
+<button id="fsbtn" type="button" tabindex="-1" aria-label="Full screen" title="Full screen" hidden></button>
+<div id="fshint" role="status" hidden></div>
+<script>
+"use strict";
+var THREADS = {{THREADS}};
+// false in the .zim build (build_zim.py): Kiwix serves the files itself.
+var USE_SW = true;
+var statusEl = document.getElementById("status");
+// The last 400 lines the game printed, for debugging: window.gameLog.
+window.gameLog = [];
+function keepLog(t) {
+  window.gameLog.push(String(t));
+  if (window.gameLog.length > 400) window.gameLog.splice(0, 100);
+}
+function setStatus(text, isError) {
+  statusEl.textContent = text;
+  statusEl.className = isError ? "error" : "";
+  statusEl.style.display = text ? "flex" : "none";
+}
+// love.js calls alert() for every LOVE error it raises, even ones the game
+// catches (a shader that WebGL 1 cannot compile falls back to a plain one).
+// Log those instead of interrupting the player.
+(function () {
+  var realAlert = window.alert.bind(window);
+  window.alert = function (msg) {
+    if (/^An error occurred before the game window could be initiali[sz]ed/.test(String(msg))) {
+      console.warn("love.js: " + msg);
+      return;
+    }
+    realAlert(msg);
+  };
+})();
+window.addEventListener("error", function (e) {
+  setStatus("Error: " + (e.message || e) + "\nReload to try again.", true);
+});
+
+// Render at most 2 device pixels per CSS pixel. Phones report 3, which costs
+// a lot of GPU time for little visible gain in this game.
+(function () {
+  var real = window.devicePixelRatio || 1;
+  var capped = Math.min(real, 2);
+  try { Object.defineProperty(window, "devicePixelRatio", { get: function () { return capped; } }); } catch (e) {}
+})();
+
+// iOS starts every AudioContext suspended until a user gesture.
+(function () {
+  var AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  var contexts = [];
+  function Wrapped(opts) { var c = new AC(opts); contexts.push(c); return c; }
+  Wrapped.prototype = AC.prototype;
+  window.AudioContext = Wrapped;
+  window.webkitAudioContext = Wrapped;
+  function resume() {
+    contexts.forEach(function (c) { if (c.state !== "running" && c.state !== "closed") c.resume(); });
+  }
+  ["touchend", "pointerup", "mousedown", "keydown"].forEach(function (ev) {
+    window.addEventListener(ev, resume, { capture: true, passive: true });
+  });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) resume(); });
+})();
+
+// Full screen. Two modes, picked once at load:
+// - "api": the Fullscreen API, standard or webkit-prefixed (desktop browsers,
+//   Android, iPad Safari, Kiwix for macOS). The button enters and leaves full
+//   screen. If the browser refuses at run time, the page switches to "scroll".
+// - "scroll": no usable API. Safari on iPhone allows full screen only for
+//   <video>, and Kiwix for iPhone/iPad turns element full screen off in its
+//   web view. A strip above the game lets a swipe scroll the page, which makes
+//   Safari collapse its bars and Kiwix hide its bars ("immersive reading", sent
+//   from Kiwix's injected onscroll once the page scrolls past 50 px). The button
+//   (and a tap on the strip) scrolls to the game and back. In Kiwix it also
+//   sends "down"/"up" to Kiwix's scrollHandler, the same message the scroll sends.
+// An installed home-screen app already has the whole screen, so no button there.
+// The button and strip stop their pointer, mouse, and touch events from
+// bubbling, so the game never sees them. The audio unlock listens on window in
+// the capture phase, so a tap on either still unlocks audio.
+(function () {
+  var btn = document.getElementById("fsbtn");
+  var hint = document.getElementById("fshint");
+  var strip = document.getElementById("fsstrip");
+  var root = document.documentElement;
+  var STRIP_H = 64;  // > 50 px, the scroll Kiwix waits for before it hides its bars
+  var ICON_ENTER = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>';
+  var ICON_EXIT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M20 9h-5V4M15 20v-5h5M4 15h5v5"/></svg>';
+  function mq(q) { return !!(window.matchMedia && window.matchMedia(q).matches); }
+  var installed = navigator.standalone === true || mq("(display-mode: standalone)") || mq("(display-mode: fullscreen)");
+
+  var std = typeof root.requestFullscreen === "function";
+  var wk = !std && typeof root.webkitRequestFullscreen === "function";
+  var allowed = std ? document.fullscreenEnabled !== false : wk ? document.webkitFullscreenEnabled !== false : false;
+  function kiwixBars() {
+    try { return window.webkit.messageHandlers.scrollHandler || null; } catch (e) { return null; }
+  }
+  var mode = (std || wk) && allowed ? "api" : "scroll";
+  var gameH = 0, hintTimer = 0, hintShown = false, ownFs = false;
+  // For tests: the mode, and the messages sent to Kiwix.
+  var state = window.fullscreenState = { mode: installed ? "installed" : mode, kiwixSent: [] };
+
+  function fsElement() { return document.fullscreenElement || document.webkitFullscreenElement || null; }
+  function scrolled() { return mode === "scroll" && window.scrollY >= STRIP_H - 2; }
+  function showHint(text, ms) {
+    hint.textContent = text;
+    hint.hidden = false;
+    clearTimeout(hintTimer);
+    hintTimer = setTimeout(function () { hint.hidden = true; }, ms);
+  }
+  function update() {
+    var on = mode === "api" ? !!fsElement() : scrolled();
+    var html = on ? ICON_EXIT : ICON_ENTER;
+    if (btn.innerHTML !== html) btn.innerHTML = html;
+    btn.title = on ? "Exit full screen" : "Full screen";
+    btn.setAttribute("aria-label", btn.title);
+  }
+  // Size the game to the window height. love.js reads the canvas's CSS size on
+  // the window's resize event, so send one when the size changes outside a
+  // resize event (iOS bars collapsing on scroll, switching modes).
+  function fit() {
+    if (mode !== "scroll" || installed) return false;
+    var h = Math.round(window.innerHeight);
+    if (h === gameH) return false;
+    gameH = h;
+    root.style.setProperty("--game-h", h + "px");
+    return true;
+  }
+  function kick() { requestAnimationFrame(function () { window.dispatchEvent(new Event("resize")); }); }
+  function kiwixSay(dir) {
+    var h = kiwixBars();
+    if (!h) return;
+    try { h.postMessage(dir); state.kiwixSent.push(dir); } catch (e) { console.warn("kiwix scrollHandler", e); }
+  }
+  function enableScroll() {
+    mode = state.mode = "scroll";
+    root.style.setProperty("--strip-h", STRIP_H + "px");
+    fit();
+    root.classList.add("fs-scroll");
+  }
+  function scrollToggle() {
+    if (scrolled()) {
+      window.scrollTo(0, 0);
+      kiwixSay("up");
+    } else {
+      window.scrollTo(0, STRIP_H);
+      kiwixSay("down");
+      if (!hintShown && !kiwixBars() && navigator.standalone === false) {
+        hintShown = true;
+        showHint("For the whole screen, tap Share, then Add to Home Screen.", 6000);
+      }
+    }
+    update();
+  }
+  function refused(e) {
+    console.warn("fullscreen refused:", e && (e.message || e.type || e));
+    ownFs = false;
+    if (mode !== "api") return;
+    enableScroll();
+    kick();
+    showHint("Full screen is not allowed here. Swipe up on the bar above the game instead.", 5000);
+    update();
+  }
+  function toggle() {
+    if (mode === "scroll") return scrollToggle();
+    try {
+      var p;
+      if (fsElement()) p = document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen();
+      else {
+        ownFs = true;
+        p = std ? root.requestFullscreen({ navigationUI: "hide" }) : root.webkitRequestFullscreen();
+      }
+      if (p && typeof p.then === "function") p.then(null, refused);
+    } catch (e) { refused(e); }
+  }
+  // love.js (SDL) also listens for fullscreenchange on document. When it sees
+  // full screen it did not ask for, it marks its window full screen and then
+  // ignores window resizes, so the game kept its old size after the browser
+  // grew the page. For full screen that this button starts, stop the event
+  // before it reaches document (this listener is on window, capture phase):
+  // SDL keeps treating the page as a resizable window and follows its size.
+  // Full screen that the game itself asks for still reaches SDL.
+  function changed(e) {
+    if (ownFs) {
+      e.stopImmediatePropagation();
+      if (!fsElement()) setTimeout(function () { if (!fsElement()) ownFs = false; }, 0);
+    }
+    update();
+    kick();
+  }
+  function isolate(el) {
+    ["pointerdown", "pointerup", "pointercancel", "mousedown", "mouseup", "touchstart", "touchend", "touchcancel",
+     "click", "dblclick", "contextmenu", "wheel"].forEach(function (ev) {
+      el.addEventListener(ev, function (e) {
+        e.stopPropagation();
+        if (ev === "contextmenu" || ev === "dblclick") e.preventDefault();
+      }, { passive: ev !== "contextmenu" && ev !== "dblclick" });
+    });
+  }
+
+  // Registered now, before love.js adds its own resize listener, so the new
+  // CSS size is in place when love.js reads it.
+  window.addEventListener("resize", function () { fit(); update(); });
+  if (installed) return;
+  ["fullscreenchange", "webkitfullscreenchange"].forEach(function (ev) { window.addEventListener(ev, changed, true); });
+  ["fullscreenerror", "webkitfullscreenerror"].forEach(function (ev) { document.addEventListener(ev, refused); });
+  window.addEventListener("scroll", function () { if (fit()) kick(); update(); }, { passive: true });
+  if (window.visualViewport) window.visualViewport.addEventListener("resize", function () { if (fit()) kick(); });
+  // In scroll mode the mouse wheel over the game must not scroll the page.
+  document.getElementById("canvas").addEventListener("wheel", function (e) {
+    if (mode === "scroll") e.preventDefault();
+  }, { passive: false });
+  isolate(btn);
+  isolate(strip);
+  btn.addEventListener("click", function () { btn.blur(); toggle(); });
+  strip.addEventListener("click", function () { if (mode === "scroll" && !scrolled()) scrollToggle(); });
+  if (mode === "scroll") enableScroll();
+  update();
+  btn.hidden = false;
+})();
+
+window.addEventListener("keydown", function (e) {
+  if ([32, 37, 38, 39, 40].indexOf(e.keyCode) > -1) e.preventDefault();
+});
+document.addEventListener("gesturestart", function (e) { e.preventDefault(); });
+
+var Module = {
+  arguments: ["./game.love", "--web-size", String(window.innerWidth), String(window.innerHeight)]
+    .concat(("ontouchstart" in window || navigator.maxTouchPoints > 0) ? ["--web-touch"] : []),
+  INITIAL_MEMORY: {{MEMORY}},
+  canvas: document.getElementById("canvas"),
+  print: function (t) { keepLog(t); console.log(t); },
+  printErr: function (t) { keepLog(t); console.error(t); },
+  totalDependencies: 0,
+  setStatus: function (text) {
+    if (text && text !== "Running...") return setStatus(text);
+    setStatus("");
+    Module.canvas.style.visibility = "visible";
+  },
+  monitorRunDependencies: function (left) {
+    this.totalDependencies = Math.max(this.totalDependencies, left);
+    if (left) {
+      setStatus("Loading… (" + (this.totalDependencies - left) + "/" + this.totalDependencies + ")");
+    }
+  },
+};
+// Called by love.js when this viewer offers no storage at all.
+Module.noSaveStorage = function () {
+  var n = document.createElement("div");
+  n.textContent = "This viewer cannot store data, so progress is lost when the game closes.";
+  n.style.cssText = "position:fixed;left:0;right:0;bottom:0;padding:10px;background:rgba(0,0,0,.8);color:#fc8;" +
+    "font:14px -apple-system,system-ui,sans-serif;text-align:center;z-index:9";
+  document.body.appendChild(n);
+  setTimeout(function () { n.remove(); }, 8000);
+};
+Module.canvas.addEventListener("webglcontextlost", function (e) {
+  e.preventDefault();
+  setStatus("The graphics context was lost. Reload to continue.", true);
+});
+
+// Saves live in IndexedDB. love.js only flushes them on page unload, which iOS
+// skips when it closes a home-screen app, so flush regularly and on hide.
+(function () {
+  var busy = false;
+  function sync() {
+    if (busy || typeof Module.syncSaves !== "function") return;
+    busy = true;
+    Module.syncSaves(function (err) { busy = false; if (err) console.error("save sync", err); });
+  }
+  setInterval(sync, 5000);
+  document.addEventListener("visibilitychange", function () { if (document.hidden) sync(); });
+  window.addEventListener("pagehide", sync);
+})();
+
+function loadScript(src) {
+  return new Promise(function (resolve, reject) {
+    var s = document.createElement("script");
+    s.src = src;
+    s.onload = resolve;
+    s.onerror = function () { reject(new Error("could not load " + src)); };
+    document.body.appendChild(s);
+  });
+}
+
+function start() {
+  if (THREADS && !window.crossOriginIsolated) {
+    setStatus("This browser did not enable cross-origin isolation, which the game needs.\n" +
+      "Reload once. If this message stays, the host must send COOP/COEP headers.", true);
+    return;
+  }
+  setStatus("Loading…");
+  loadScript("game.js")
+    .then(function () { return loadScript("love.js"); })
+    .then(function () { return Love(Module); })
+    .catch(function (e) { setStatus("Error: " + e.message, true); });
+}
+
+// The service worker keeps the game offline and adds the COOP/COEP headers that
+// love.js threads need. On the very first visit it has to take control and
+// reload the page once before those headers apply.
+if (USE_SW && "serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").then(function (reg) {
+    if (navigator.serviceWorker.controller) return start();
+    if (sessionStorage.getItem("sw-reloaded")) return start();
+    var sw = reg.installing || reg.waiting || reg.active;
+    setStatus("Saving the game for offline use…\n(about 80 MB, first visit only)");
+    function ready() {
+      sessionStorage.setItem("sw-reloaded", "1");
+      location.reload();
+    }
+    if (sw && sw.state === "activated") return ready();
+    navigator.serviceWorker.addEventListener("controllerchange", ready);
+    if (sw) sw.addEventListener("statechange", function () {
+      if (sw.state === "redundant") setStatus("Offline install failed. Reload to retry.", true);
+    });
+  }).catch(function (e) {
+    console.error(e);
+    start();
+  });
+} else {
+  start();
+}
+</script>
+</body>
+</html>
