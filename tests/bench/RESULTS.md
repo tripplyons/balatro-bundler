@@ -1,5 +1,269 @@
 # Web bundle benchmark results
 
+## November 29 vanilla atlas startup reuse
+
+Reusing the decoded pixels for 17 vanilla atlases cut mean `love.load` from
+786.28 ms at `44ee05a` to 723.82 ms with the atlas patch. The mean savings of
+62.46 ms (7.94%) exceeded the 32.43 ms variation threshold. Both startup
+passes still construct their own LÖVE Images. The cache shares only the
+matching decoded PNG data between the first render settings pass and the
+Steamodded vanilla atlas reset.
+
+### Baseline profile
+
+A separate warmed `44ee05a` run took 19,225.2 ms from navigation to menu
+buttons. The service worker supplied `game.data` in 37 ms. The archive
+dependency completed at 70.75 ms, the first Lua print came at 147.26 ms, and
+`main.lua` ended at 295.63 ms. `love.load` took 806.51 ms. The scripted
+splash took another 14,072.39 ms from load end to menu state, and the menu
+buttons followed 4,050.4 ms later. Those waits dominate the warmed startup.
+On a first visit, the build also has to fetch the roughly 72 MB archive.
+ZIP inspection puts about 97% of its bytes in fonts and media. The request
+starts after Wasm initialization and startup save sync. The warmed timings
+measure the service worker's local response.
+
+The stock benchmark used `boot_timer` marks and inclusive loader timers.
+The largest boot phases were Steamodded atlas injection (281 ms), core
+shaders (154 ms), mod loading (108 ms), and localization (100 ms).
+A separate instrumented run wrapped the image, shader, and sound APIs with
+`love.timer.getTime`, recorded paths, and grouped calls by `love.load` or
+splash. During `love.load`, 132 `newImageData` calls took 298.73 ms, 23
+`newShader` calls took 191.73 ms, and 135 `newImage` calls took 167.16 ms.
+These scopes overlap. The second pass over the same 17 vanilla PNGs used
+69.83 ms in `newImage`, including 64.80 ms in PNG decodes. The equivalent
+warm-up decode sum was 64.92 ms. The second vanilla `Jokers.png` decode
+alone used 21.32 ms. The splash created 36 sound sources in 181.44 ms,
+including 151.49 ms in nested `newSoundData` calls. It recreated
+`whoosh1.ogg` 31 times for 62.38 ms. That work falls within the scripted
+splash window.
+
+In the stock run, steady round frames took 5.40 ms of game CPU work and
+23.42 ms between frame starts at the median. LÖVE reported 98 draw calls and
+335 automatically batched draws per round frame. Scoring CPU work was 8.97 ms
+at p95. The JavaScript gap from callback return to the next animation frame
+had a 17.78 ms median in the round. Round Lua heap peaked at 21.41 MiB,
+texture memory was 64.87 MiB by LÖVE's estimate, and Wasm capacity was
+256 MiB.
+
+The attribution run timed existing `Game:update` checkpoints and wrapped
+selected update and draw functions. The round movement loop took 1.47 ms at
+the median. The moveable update loop took 0.56 ms at the median overall and
+3.83 ms in the 22 highest-CPU round frames. `CardArea:draw` and `UIBox:draw`
+had inclusive medians of 1.16 and 1.06 ms. During scoring,
+`EventManager:update` and `nuGC` reached 1.94 and 1.64 ms at p95.
+
+A Chromium DevTools Protocol trace captured `gpu`, `viz`, `cc`, `benchmark`,
+and `blink.user_timing` events. The bounded buffer lost its startup marker.
+The three game frame windows survived and were aligned against independent
+JavaScript animation-frame timestamps with 0.013 ms p95 alignment error.
+GPU-process `WebGL` spans, substantially overlapping
+`CommandBufferStub::OnAsyncFlush`, averaged 7.65, 23.48, and 20.70 ms of
+elapsed time per menu, round, and scoring frame. The same spans used 0.74,
+1.74, and 1.59 ms of GPU-process thread CPU time per frame. Viz
+`Display::DrawAndSwap` took about 0.06 ms per frame. The WebGL spans include
+off-CPU time and leave GPU hardware execution, driver waits, and scheduling
+unresolved. For frame-time work, these timings give a place to check whether
+compatible card and UI draws can issue fewer WebGL submissions.
+
+### Matched 1x results
+
+The comparison used a MacBook Pro with an Apple M3 Max (12 performance and
+4 efficiency CPU cores, 64 GiB RAM) on macOS 27.2.1 (26B131). It ran
+Playwright 1.64.0 and headless Chromium 156.0.8078.4 with
+`--use-angle=metal`, which reported the Apple M3 Max ANGLE Metal renderer.
+The executable was
+`~/Library/Caches/ms-playwright/chromium_headless_shell-1248/chrome-headless-shell-mac-arm64/chrome-headless-shell`.
+The viewport was 844×390 CSS pixels at DPR 2, for a 1688×780 canvas. The
+game used 1x atlases on the bundled love.js compat runtime (LÖVE 11.5, PUC
+Lua 5.1).
+
+Both builds used the same local `dist/Balatro-modded.love` and byte-identical
+`main.lua` and `bench.lua`. The input archive SHA-256 was
+`d495499fe23bd6637614d939198de07019a1ed41d46dbda0ea23e807829bd60c`.
+The only changed archive entries were the two marked startup call sites in
+`game.lua` and the direct and baked Steamodded sources, plus the load shim.
+Each invocation started a new browser context, primed the service worker,
+cleared saves for one full warm-up, and then measured one load in the same
+context. The startup delays were enabled. The game settled for 2 s before
+each 10 s menu and round sample, then played the first five cards of the
+small blind hand and sampled scoring for 8 s. The six measured loads and
+the six warm-ups each completed with seed `BENCH1`, **15 chips**, a
+service-worker cache hit for `game.data`, and zero page errors.
+
+The columns follow execution order. SD is the sample standard deviation
+across three loads for each build. Each frame metric summarizes one sample
+window per load.
+
+| Metric | A1 | B1 | A2 | B2 | A3 | B3 | A mean ± SD | B mean ± SD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `love.load` (ms) | 801.60 | 742.30 | 781.58 | 711.97 | 775.67 | 717.20 | 786.28 ± 13.59 | 723.82 ± 16.21 |
+| Navigation to menu buttons (ms) | 19,177.50 | 19,146.90 | 19,209.90 | 19,098.20 | 19,164.50 | 19,162.50 | 19,183.97 ± 23.38 | 19,135.87 ± 33.54 |
+| `newImageData` time before menu (ms) | 302.90 | 235.50 | 294.60 | 225.90 | 290.20 | 227.90 | 295.90 ± 6.45 | 229.77 ± 5.06 |
+| Round CPU work, median (ms) | 5.64 | 5.67 | 5.63 | 5.61 | 5.68 | 5.55 | 5.65 ± 0.03 | 5.61 ± 0.06 |
+| Round frame interval, median (ms) | 24.49 | 24.31 | 24.47 | 24.37 | 24.28 | 24.23 | 24.41 ± 0.12 | 24.30 ± 0.07 |
+| Scoring CPU work, p95 (ms) | 9.41 | 10.32 | 9.26 | 9.44 | 9.67 | 10.05 | 9.45 ± 0.21 | 9.94 ± 0.45 |
+
+The three `love.load` savings were 59.30, 69.61, and 58.47 ms, with a paired
+sample SD of 6.21 ms. The threshold is twice the larger of the two builds'
+sample SDs. `newImageData` calls fell from 132 to 115 in every measured and
+warm-up load. The navigation-to-buttons difference was 48.10 ms against
+its 67.09 ms threshold. The round and scoring timing changes in the table
+were also within measured variation. The median round draw count was 98 in every
+load.
+
+### Memory and archive cost
+
+The patch added 1,196 bytes of compressed Lua to `game.data`
+(72,348,745 to 72,349,941 bytes). Wasm linear-memory capacity at the menu
+and its high-water capacity were both 256 MiB in every measured load.
+LÖVE's texture estimate at the menu and during the round was 64.87 MiB
+in both builds. The Lua heap at `love.load` end grew from 22.12 to 22.40 MiB
+(values within 0.01 MiB per build). Lua heap at the menu moved from
+14.98 ± 0.01 to 15.10 ± 0.06 MiB, and round peak from 21.58 ± 0.10 to
+21.72 ± 0.11 MiB. The latter movements were within the measured spread.
+
+The 17 RGBA8 images contain 15.48 MiB of decoded pixels at 1x and 61.93 MiB
+at 2x. The cache holds references to already decoded pixels, which may
+extend their residency. It drops a reference on reuse and clears any
+remainder at reset or `love.load` exit. Lua heap size, Wasm capacity, and
+LÖVE's texture estimate measure different parts of memory use. The runs did
+not measure the transient peak of live native ImageData or browser and
+driver memory.
+
+### Gameplay checks
+
+The five LuaJIT checks and the build-transform check ran against the
+integrated patch. Four Lua checks and the build-transform check exited 0
+on the first pass. The performance shim check initially exited 1 on
+`copy_table sample 8 key order`, then exited 0 in all 12 repeat runs. The
+same check failed once in 12 runs on the untouched `44ee05a` source. A
+temporary probe comparing two calls to the original `copy_table` also
+failed the same order assertion once in 12 runs. The test and the two
+runtime files it loads are byte-identical across builds.
+
+The Chromium self-test with ANGLE Metal selected the small blind and
+resolved five cards for **108 chips** with seed `BAKETEST`. It exited 0
+with no page errors.
+
+The seven-scenario suite exited 0 after 259 s with SwiftShader at 1280×720
+CSS pixels, DPR 1, the test-only fast start, and game speed 4. The verdicts
+below use the runner's elapsed times. The self-test and suite used separate
+loopback servers and separate builds.
+
+| Scenario | Verdict | Time (s) | Observed result |
+| --- | --- | ---: | --- |
+| `menus` | PASS | 9.6 | Options and Settings, 15 collection pages, the second joker page, and all five mod pages. |
+| `packs` | PASS | 156.7 | Opened and picked a card from all 41 packs across seven kinds. |
+| `shop` | PASS | 21.2 | Played two ordinary hands, forced a win, cashed out, bought a joker and pack, picked a card, rerolled, sold a joker, and opened the in-run menus. |
+| `consumables` | PASS | 23.5 | Used all seven required base-game consumables and cashed out. The optional Paperback Page of Wands was unusable in this run and the driver skipped it. |
+| `boss` | PASS | 20.2 | Skipped two blinds, applied their tags, played a hand against The Coda, forced a win, and reached ante 2. |
+| `gameover` | PASS | 6.8 | Lost the last hand against the test blind and reached the game-over overlay. |
+| `crash` | PASS | 1.8 | Captured the deliberate Lua crash screen and expected error text with zero page errors. |
+
+A separate 2x smoke ran one fresh-profile load per build with ANGLE Metal,
+844×390 CSS pixels, DPR 2, and the real splash and menu delays. A temporary
+Lua hook set `G.SETTINGS.GRAPHICS.texture_scaling = 2` before `love.load`
+and counted the 17 named vanilla paths through `love.image.newImageData`
+during the load. The baseline decoded each path twice (34 total). The
+atlas patch decoded each once (17 total). Both reached the main menu at
+2x with the same LÖVE texture estimate of 243,661,034 bytes (232.37 MiB)
+and exited 0 with no page errors. This smoke covered startup to menu.
+The Lua checks covered graphics scale changes and reinjection. The 2x
+smoke supplied no saved-setting reload, gameplay, or peak native-memory
+measurement.
+
+### Reproduce the comparison and checks
+
+From the checkout with the atlas patch, set `love_file` to your absolute path
+to the same local archive. The commands create their own build folders,
+cache, and logs. They need Python 3, uv, LuaJIT, Node.js, and the Chromium
+headless shell for Playwright 1.64.0. If the browser is missing, install it
+with `uv run --with playwright==1.64.0 playwright install chromium-headless-shell`.
+On macOS, run Chromium from a shell that allows Mach service registration.
+Run the browser commands serially on an otherwise idle host.
+
+```sh
+set -eu
+repo=$PWD
+love_file=/Users/tripp/projects/balatro-bundler/dist/Balatro-modded.love
+work=$(mktemp -d)
+export UV_CACHE_DIR="$work/uv-cache"
+export PYTHONDONTWRITEBYTECODE=1
+printf 'Results directory %s\n' "$work"
+shasum -a 256 "$love_file"
+
+mkdir "$work/base-src"
+git archive 44ee05a web tests/bench/bench.lua | tar -x -C "$work/base-src"
+hook="$repo/tests/bench/bench.lua"
+cmp "$work/base-src/tests/bench/bench.lua" "$hook"
+cfg="BENCH_CFG={settle=2.0,window=10.0,play_window=8.0} require('bench')"
+python3 "$work/base-src/web/build_pwa.py" --love "$love_file" --out "$work/A" \
+  --extra-lua "$hook" --append-main "$cfg" > "$work/A-build.log" 2>&1
+python3 web/build_pwa.py --love "$love_file" --out "$work/B" \
+  --extra-lua "$hook" --append-main "$cfg" > "$work/B-build.log" 2>&1
+
+# For a separate stock baseline profile, run the same benchmark against A.
+# The extra path timers and Chromium trace described above were a separate load.
+for pair in 1 2 3; do
+  for side in A B; do
+    label="$side$pair"
+    uv run --with playwright==1.64.0 python tests/bench/run_bench.py \
+      --web "$work/$side" --runs 1 --port 8796 --gpu metal --viewport 844x390 \
+      --dpr 2 --label "$label" --json "$work/$label.json" > "$work/$label.log" 2>&1
+  done
+done
+
+python3 - "$work" <<'PY'
+import json
+import statistics
+import sys
+from pathlib import Path
+
+folder = Path(sys.argv[1])
+values = {"A": [], "B": []}
+environment = None
+for pair in range(1, 4):
+    for side in values:
+        label = f"{side}{pair}"
+        report = json.loads((folder / f"{label}.json").read_text())
+        measured, = report["runs"]
+        environment = environment or report["env"]
+        assert report["env"] == environment, label
+        assert not report["errors"], label
+        for load in (report["warmup"], measured):
+            result = load["result"]
+            assert (result["cfg"]["seed"], result["chips"], result["status"]) == ("BENCH1", "15", "ok"), label
+            assert load["res"]["game.data"]["sw"] and not load["errors"], label
+        marks = measured["result"]["marks"]
+        values[side].append(round(marks["load_end"] - marks["run_called"], 2))
+values["A−B"] = [round(a - b, 2) for a, b in zip(values["A"], values["B"])]
+for label, samples in values.items():
+    print(label, samples, "mean", round(statistics.mean(samples), 2),
+          "sample SD", round(statistics.stdev(samples), 2))
+PY
+```
+
+Run the checks from the same shell. The Chromium self-test and suite
+each build a separate test copy and serve it on loopback. Their logs,
+including the deliberate crash screen and scenario report, go under
+`$work`.
+
+```sh
+luajit tests/bit_check.lua web/runtime/compat51.lua
+luajit tests/coop_check.lua
+luajit tests/bench/perf_shims_check.lua
+luajit tests/bench/load_shims_check.lua
+luajit tests/bench/render_shims_check.lua
+python3 tests/bench/build_transforms_check.py "$love_file"
+
+uv run --with playwright==1.64.0 python tests/bench/selftest_web.py \
+  --build --love "$love_file" --out "$work/selftest-web" --port 8792 \
+  > "$work/selftest.log" 2>&1
+uv run --python 3.12 tests/scenario/run.py --love "$love_file" \
+  --build-dir "$work/scenario-web" --out "$work/scenario-report" --port 8801 \
+  > "$work/scenarios.log" 2>&1
+```
+
 ## November 28 startup, rendering, and scoring
 
 Three interleaved pairs compared commit `0021288` with the optimized build on

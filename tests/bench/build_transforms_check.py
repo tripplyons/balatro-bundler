@@ -16,11 +16,35 @@ import build_pwa
 import lovejs_patches
 
 
+def check_startup_atlases(original, web):
+    game = "game.lua"
+    reset_files = build_pwa._ATLAS_RESET_FILES
+    marker = b"shims.startup_atlas_pass"
+    sources = {name: original.read(name) for name in (game, *reset_files)}
+    assert marker + b"(self, false)" in web.read(game)
+    for name in reset_files:
+        assert marker + b"(G, true)" in web.read(name), name
+    # A changed core atlas loop or an incompatible baked SMODS reset leaves
+    # both passes on the original code path.
+    for name, old, new in (
+        (game, b'"x/BlindChips.png"', b'"x/custom-chips.png"'),
+        (reset_files[-1], b"G:set_render_settings() -- restore originals", b"G:custom_render_settings() -- restore originals"),
+    ):
+        assert old in sources[name]
+        modified = io.BytesIO()
+        with zipfile.ZipFile(modified, "w") as changed:
+            for entry, data in sources.items():
+                changed.writestr(entry, data.replace(old, new, 1) if entry == name else data)
+        with zipfile.ZipFile(modified) as changed:
+            assert build_pwa.patch_atlas_passes(changed) == {}, name
+
+
 def check_game(path):
     data, problems = build_pwa.convert_love(path, skip_unsupported=False, threads=False)
     assert not problems
     sound_manager = "engine/sound_manager.lua"
     with zipfile.ZipFile(path) as original, zipfile.ZipFile(io.BytesIO(data)) as web:
+        check_startup_atlases(original, web)
         for item in original.infolist():
             if item.filename.lower().endswith((".ogg", ".mp3", ".png")):
                 output = web.getinfo(item.filename)

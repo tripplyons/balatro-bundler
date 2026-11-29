@@ -105,6 +105,58 @@ def patch_sound_manager(text: str) -> str:
     return new
 
 
+_ATLAS_START = "    self:set_render_settings()\n\n    self:set_language()"
+_ATLAS_RESET = (
+    "        pre_inject_class = function(self)\n"
+    "            G:set_render_settings() -- restore originals first in case a texture pack was disabled\n"
+    "        end,"
+)
+_ATLAS_RESET_FILES = (
+    "Mods/smods/src/game_object.lua",
+    "lovely_bake/buffers/SMODS/_/src/game_object.lua",
+)
+
+
+def patch_atlas_passes(archive: zipfile.ZipFile) -> dict[str, bytes]:
+    """Mark the two matching startup passes, or leave all sources untouched."""
+    names = ("game.lua", *_ATLAS_RESET_FILES)
+    if not all(name in archive.namelist() for name in names):
+        return {}
+    sources = {name: archive.read(name) for name in names}
+    game = sources["game.lua"]
+    render_settings = re.search(
+        rb"^function Game:set_render_settings\(\)\n.*?^end\n(?=\nfunction Game:init_window\()",
+        game, re.M | re.S,
+    )
+    # Fingerprint the known atlas loops and settings. Updated or patched
+    # renderers fall back to their original image loading.
+    if not render_settings or hashlib.sha256(render_settings[0]).hexdigest() != (
+        "0eb6ff25cd5862b645b12226b9e693a66452fb2cd9e6d1bc733af3c0b435839a"
+    ):
+        return {}
+
+    def marked_call(indent, owner, reset):
+        return (
+            f'{indent}local shims = package.loaded["lovely_bake.load_shims"]\n'
+            f"{indent}if shims and shims.startup_atlas_pass then\n"
+            f"{indent}    shims.startup_atlas_pass({owner}, {reset})\n"
+            f"{indent}else\n"
+            f"{indent}    {owner}:set_render_settings()\n"
+            f"{indent}end"
+        )
+
+    if game.count(_ATLAS_START.encode()) != 1 or any(
+        sources[name].count(_ATLAS_RESET.encode()) != 1 for name in _ATLAS_RESET_FILES
+    ):
+        return {}
+    start = _ATLAS_START.replace("    self:set_render_settings()", marked_call("    ", "self", "false"))
+    reset = _ATLAS_RESET.replace(_ATLAS_RESET.splitlines()[1], marked_call("            ", "G", "true"))
+    return {
+        "game.lua": game.replace(_ATLAS_START.encode(), start.encode()),
+        **{name: sources[name].replace(_ATLAS_RESET.encode(), reset.encode()) for name in _ATLAS_RESET_FILES},
+    }
+
+
 def convert_love(src: Path, skip_unsupported: bool, threads: bool) -> tuple[bytes, list[str]]:
     out = io.BytesIO()
     problems, changed = [], 0
@@ -112,9 +164,10 @@ def convert_love(src: Path, skip_unsupported: bool, threads: bool) -> tuple[byte
         names = set(zin.namelist())
         if "lovely_bake/boot.lua" not in names:
             raise SystemExit(f"{src} is not a build_love.py output (no lovely_bake/boot.lua)")
+        atlas_sources = patch_atlas_passes(zin)
         for info in zin.infolist():
-            data = zin.read(info)
             name = info.filename
+            data = atlas_sources[name] if name in atlas_sources else zin.read(info)
             is_lua = name.endswith(".lua") or (
                 name.startswith("lovely_bake/buffers/") and not name.endswith((".fs", ".vs", ".glsl", "/")))
             if is_lua:

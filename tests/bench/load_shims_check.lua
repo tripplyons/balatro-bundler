@@ -120,6 +120,7 @@ local png_headers = {
 
 local font_loads = {}
 local image_loads = {}
+local image_source_overrides = {}
 local function mock_image(path, opts)
 	local img = {
 		path = path,
@@ -163,7 +164,10 @@ love = {
 		remove = function(p) fs_files[p] = nil; return true end,
 		mount = function() return true end,
 		unmount = function() return true end,
+		getSource = function() return "/game.data" end,
+		getRealDirectory = function(p) return image_source_overrides[p] or "/game.data" end,
 	},
+	image = { newImageData = function(path) return { path = path } end },
 	graphics = {
 		newFont = function(file, scale)
 			font_loads[#font_loads + 1] = { file = file, scale = scale }
@@ -171,7 +175,9 @@ love = {
 		end,
 		newImage = function(path, opts)
 			image_loads[#image_loads + 1] = { path = path, opts = opts }
-			return mock_image(path, opts)
+			local img = mock_image(path, opts)
+			img.data = love.image.newImageData(path)
+			return img
 		end,
 	},
 }
@@ -256,9 +262,11 @@ end
 
 G = Game()
 
+local load_atlases
 function love.load()
 	now = 11.25
 	boot_timer("a", "b", 0.5)
+	if load_atlases then load_atlases() end
 	now = 12.50
 	boot_timer("b", "c", 1.0)
 	return "loaded"
@@ -447,6 +455,60 @@ now = 15.0
 boot_timer("after", "done", 1.0)
 check("boot_timer runs normally after love.load", boot_draws, 1)
 check("boot_timer updated G.ARGS.bt after load", G.ARGS.bt, 15.0)
+
+-- The build marks Game:start_up and SMODS.Atlas.pre_inject_class. Other
+-- set_render_settings calls and injections keep loading from their paths.
+for _, scale in ipairs({ 1, 2 }) do
+	G.SETTINGS.GRAPHICS.texture_scaling = scale
+	local reset_image
+	load_atlases = function()
+		S.startup_atlas_pass(G, false)
+		local first = G.ASSET_ATLAS.cards_1.image
+		local skin = G.ASSET_ATLAS.collab_TW_1.image
+		S.startup_atlas_pass(G, true)
+		reset_image = G.ASSET_ATLAS.cards_1.image
+		check("startup reuses decoded core pixels at " .. scale .. "x", reset_image.data, first.data)
+		check("startup creates a separate core Image", reset_image ~= first, true)
+		check("startup preserves the Image's dpi scale", reset_image.opts.dpiscale, scale)
+		check("startup applies the mipmap filter to the new Image", reset_image.mipmap_calls[1][2], 0.5)
+		check("active skin still decodes independently", G.ASSET_ATLAS.collab_TW_1.image.data ~= skin.data, true)
+		local mod_path = "Mods/Paperback/assets/" .. scale .. "x/jokers.png"
+		G.ASSET_ATLAS.cards_1.image = love.graphics.newImage(mod_path, reset_image.opts)
+		check("mod override loads after vanilla reset", G.ASSET_ATLAS.cards_1.image.path, mod_path)
+	end
+	love.load()
+	S.startup_atlas_pass(G, true)
+	check("later reinjection decodes the core atlas again", G.ASSET_ATLAS.cards_1.image.data ~= reset_image.data, true)
+end
+
+local path_1x = "resources/textures/1x/8BitDeck.png"
+G.SETTINGS.GRAPHICS.texture_scaling = 1
+local decoder = love.image.newImageData
+load_atlases = function()
+	S.startup_atlas_pass(G, false)
+	local first = G.ASSET_ATLAS.cards_1.image
+	image_source_overrides[path_1x] = "/texture-pack.zip"
+	S.startup_atlas_pass(G, true)
+	check("shadowed path decodes from the replacement archive", G.ASSET_ATLAS.cards_1.image.data ~= first.data, true)
+	image_source_overrides[path_1x] = nil
+
+	S.startup_atlas_pass(G, false)
+	G.SETTINGS.GRAPHICS.texture_scaling = 2
+	S.startup_atlas_pass(G, true)
+	check("changed scale loads the correct path", G.ASSET_ATLAS.cards_1.image.data.path, "resources/textures/2x/8BitDeck.png")
+end
+love.load()
+check("startup restored the image decoder", love.image.newImageData, decoder)
+
+local discarded = setmetatable({}, { __mode = "v" })
+load_atlases = function()
+	S.startup_atlas_pass(G, false)
+	discarded[1] = G.ASSET_ATLAS.cards_1.image.data
+	G:set_render_settings()
+end
+love.load()
+collectgarbage("collect")
+check("unconsumed startup data becomes collectible after load", discarded[1], nil)
 
 -- 6. G.FPS_CAP spin-lock disabled --------------------------------------------
 check("G.FPS_CAP set to math.huge", G.FPS_CAP, math.huge)

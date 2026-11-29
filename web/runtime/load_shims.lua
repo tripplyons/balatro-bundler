@@ -9,7 +9,8 @@
 --   2. Lazy-load unused demo logos (playstack_logo, localthunk_logo) and
 --      inactive vanilla collab_* atlases in Game:set_render_settings(),
 --      answering SMODS's columns/rows dimension scan from the 24-byte PNG
---      header without decoding.
+--      header without decoding. Reuse decoded core PNGs on the SMODS startup
+--      reset while still creating separate Images.
 --   3. Skip invisible WebGL clear/rectangle/print/present inside boot_timer
 --      during love.load while keeping boot_timer callable and G.ARGS.bt
 --      updated (so bench.lua still records boot phases).
@@ -33,6 +34,8 @@ local rawget, rawset, getmetatable, setmetatable = rawget, rawset, getmetatable,
 local pcall, error, assert = pcall, error, assert
 local table_concat = table.concat
 local unpack = unpack or table.unpack
+local in_boot = false
+local startup_atlas_data
 
 local function upvalue(f, name)
 	if type(f) ~= "function" or not debug or not debug.getupvalue then return nil end
@@ -296,6 +299,7 @@ end
 do
 	local lg = love and love.graphics
 	local lfs = love and love.filesystem
+	local li = love and love.image
 	if type(Game) == "table" and type(Game.set_render_settings) == "function" and lg and type(lg.newImage) == "function" then
 		local raw_set_render_settings = Game.set_render_settings
 		local LAZY_IMG = {}
@@ -433,12 +437,105 @@ do
 			stats.deferred = stats.deferred + 1
 		end
 
+		-- Only these vanilla PNGs are decoded in both marked startup passes.
+		local core_png = {
+			["8BitDeck.png"] = true, ["8BitDeck_opt2.png"] = true,
+			["BlindChips.png"] = true, ["Enhancers.png"] = true, ["Jokers.png"] = true,
+			["ShopSignAnimation.png"] = true, ["Tarots.png"] = true, ["Vouchers.png"] = true,
+			["balatro.png"] = true, ["boosters.png"] = true, ["chips.png"] = true,
+			["gamepad_ui.png"] = true, ["icons.png"] = true, ["stickers.png"] = true,
+			["tags.png"] = true, ["ui_assets.png"] = true, ["ui_assets_opt2.png"] = true,
+		}
+		local active_pass
+
+		M.startup_atlas_pass = function(game, reuse)
+			if not in_boot or active_pass or game ~= rawget(_G, "G") or not li or not lfs
+				or type(lfs.getSource) ~= "function" or type(lfs.getRealDirectory) ~= "function" then
+				return game:set_render_settings()
+			end
+			local scale = game.SETTINGS.GRAPHICS.texture_scaling or 2
+			local source = lfs.getSource()
+			if not reuse then
+				startup_atlas_data = { scale = scale, source = source, images = {} }
+			end
+			local pass = startup_atlas_data
+			if reuse then startup_atlas_data = nil end
+			if not pass or not source or source == "" or pass.source ~= source or pass.scale ~= scale
+				or (scale ~= 1 and scale ~= 2) then
+				return game:set_render_settings()
+			end
+			pass.game = game
+			pass.reuse = reuse
+			pass.prefix = "resources/textures/" .. scale .. "x/"
+			active_pass = pass
+			local res = { pcall(game.set_render_settings, game) }
+			active_pass = nil
+			if not res[1] then
+				startup_atlas_data = nil
+				error(res[2], 0)
+			end
+			return unpack(res, 2, table.maxn(res))
+		end
+
+		local function matches_core_png(pass, path, opts)
+			if type(path) ~= "string" or path:sub(1, #pass.prefix) ~= pass.prefix
+				or not core_png[path:sub(#pass.prefix + 1)] or type(opts) ~= "table"
+				or opts.mipmaps ~= true or opts.dpiscale ~= pass.scale then
+				return false
+			end
+			for key in pairs(opts) do
+				if key ~= "mipmaps" and key ~= "dpiscale" then return false end
+			end
+			-- Saves or mounted mods can shadow an archive path.
+			return lfs.getRealDirectory(path) == pass.source
+		end
+
+		local function new_core_image(pass, constructor, path, opts)
+			local decode = li.newImageData
+			local previous = pass.images[path]
+			if type(decode) ~= "function" then return constructor(path, opts) end
+			if pass.reuse then
+				pass.images[path] = nil
+				if not previous or previous.decode ~= decode or previous.constructor ~= constructor then
+					return constructor(path, opts)
+				end
+			end
+			-- Keep the path and settings going through the usual newImage
+			-- chain, including compat51's NPOT and mipmap handling. Only
+			-- substitute its matching decode, for this constructor call.
+			local function scoped_decode(src, ...)
+				if src ~= path or select("#", ...) ~= 0 then return decode(src, ...) end
+				if previous and pass.reuse then
+					local data = previous.data
+					previous = nil
+					return data
+				end
+				local data = decode(src)
+				if not pass.reuse then
+					pass.images[path] = { data = data, decode = decode, constructor = constructor }
+				end
+				return data
+			end
+			li.newImageData = scoped_decode
+			local ok, result = pcall(constructor, path, opts)
+			if li.newImageData == scoped_decode then li.newImageData = decode end
+			if not ok then error(result, 0) end
+			return result
+		end
+
 		local function inner_srs(self, ...)
 			local active_collabs = collect_active_collabs(self)
+			local pass = active_pass
+			if pass and pass.game ~= self then pass = nil end
 			local saved_newImage = lg.newImage
 			lg.newImage = function(path, opts, ...)
-				if select("#", ...) == 0 and is_lazy_atlas_path(path, active_collabs) then
-					return make_stub(path, opts)
+				if select("#", ...) == 0 then
+					if is_lazy_atlas_path(path, active_collabs) then
+						return make_stub(path, opts)
+					end
+					if pass and matches_core_png(pass, path, opts) then
+						return new_core_image(pass, saved_newImage, path, opts)
+					end
 				end
 				return saved_newImage(path, opts, ...)
 			end
@@ -516,7 +613,6 @@ do
 	local raw_load = love and love.load
 	local getTime = love and love.timer and love.timer.getTime
 	if type(raw_bt) == "function" then
-		local in_boot = false
 		local stats = { skipped = 0, passed = 0 }
 		M.boot_timer_stats = stats
 		M.raw_boot_timer = raw_bt
@@ -526,6 +622,7 @@ do
 				in_boot = true
 				local res = { pcall(raw_load, ...) }
 				in_boot = false
+				startup_atlas_data = nil
 				if not res[1] then
 					error(res[2], 0)
 				end
