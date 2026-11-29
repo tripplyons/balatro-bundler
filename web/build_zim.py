@@ -23,6 +23,7 @@ from libzim.writer import Compression, Creator, Hint, Item, StringProvider
 from PIL import Image
 
 HERE = Path(__file__).resolve().parent
+SHELL = HERE / "shell"
 
 MIMETYPES = {
     ".html": "text/html",
@@ -62,7 +63,16 @@ def zim_index_html(text: str) -> str:
     old = "var USE_SW = true;"
     if old not in text:
         raise SystemExit("index.html has no USE_SW switch; rebuild dist/web with the current build_pwa.py")
-    return text.replace(old, "var USE_SW = false;", 1)
+    text = text.replace(old, "var USE_SW = false;", 1)
+    for slot, filename in (
+        ("  /* ZIM_FULLSCREEN_STYLE */", "zim_fullscreen.css"),
+        ("<!-- ZIM_FULLSCREEN_CONTROLS -->", "zim_fullscreen.html"),
+        ("// ZIM_FULLSCREEN_SCRIPT", "zim_fullscreen.js"),
+    ):
+        # Older web builds already have these sections inline.
+        if slot in text:
+            text = text.replace(slot, (SHELL / filename).read_text().rstrip("\n"), 1)
+    return text
 
 
 def icon48(web: Path) -> bytes:

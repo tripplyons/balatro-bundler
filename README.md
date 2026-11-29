@@ -60,21 +60,6 @@ To install it on the phone:
 To update, rebuild and upload `dist/web` again. The next start while online
 fetches the new version, and the start after that uses it. Saves stay.
 
-### Full screen
-
-A small button in the top-left corner enters full screen where the browser
-has the Fullscreen API, in its standard or `webkit` form: desktop browsers,
-Android, iPad Safari, and Kiwix for macOS. Tap it again to leave. The button
-sits over the blind and score panel, which takes no taps, and its own taps do
-not reach the game.
-
-Safari on iPhone allows full screen only for video, and Kiwix for iPhone and
-iPad turns it off (kiwix-apple enables element full screen only on macOS).
-There the page shows a strip above the game instead. Swipe the strip up, or
-tap the button, and Safari collapses its bars and Kiwix hides its bars. Tap
-the button again to get the bars back. In Safari, Share > Add to Home Screen
-gives the whole screen; the installed app shows no button.
-
 ### Kiwix (.zim)
 
 One command builds `dist/Balatro-modded.zim` (about 73 MB) for the Kiwix
@@ -107,6 +92,14 @@ the phone with AirDrop or the Files app. In Kiwix, open the library, tap the
 button that opens a file, and pick `Balatro-modded.zim`. Kiwix can also open
 it from the share sheet of AirDrop or Files. The Kiwix iOS app was not tested
 here; the checks below use kiwix-serve and headless Chromium on the Mac.
+
+#### Full screen in Kiwix
+
+The ZIM includes a full screen button over the blind and score panel. Tap
+it to enter or leave full screen in readers that support the Fullscreen API.
+On iPhone and iPad, Kiwix uses a scroll strip above the game. Swipe the
+strip up or tap the button to hide the reader's bars. Tap the button again
+to show them.
 
 ### What the web build changes
 

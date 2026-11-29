@@ -1,0 +1,37 @@
+  /* Full screen button: small, see-through, inside the safe area (notch, home bar).
+     Top left, over the game's display-only blind and score panel. The top-right
+     corner is not free: on 16:9 screens (667x375) the Sell tab of a selected
+     consumable reaches under it. tests/zim/check_fullscreen.py (probe-layout)
+     checks the button against every card, card area, and game button. */
+  #fsbtn { position: fixed; z-index: 10; top: calc(env(safe-area-inset-top, 0px) + 6px);
+    left: calc(env(safe-area-inset-left, 0px) + 6px); width: 32px; height: 32px; padding: 5px; margin: 0;
+    border: 0; border-radius: 7px; background: rgba(0, 0, 0, .4); color: #fff; opacity: .55;
+    cursor: pointer; touch-action: manipulation; }
+  #fsbtn[hidden], #fshint[hidden] { display: none; }
+  #fsbtn:hover { opacity: .9; }
+  #fsbtn svg { display: block; width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width: 2.4;
+    stroke-linecap: round; stroke-linejoin: round; pointer-events: none; }
+  #fshint { position: fixed; z-index: 10; left: 50%; transform: translateX(-50%); max-width: 90vw;
+    top: calc(env(safe-area-inset-top, 0px) + 46px); padding: 8px 12px; border-radius: 8px;
+    background: rgba(0, 0, 0, .8); color: #fff; font: 14px -apple-system, system-ui, sans-serif;
+    text-align: center; pointer-events: none; }
+  /* Scroll fallback, used where the Fullscreen API is missing or refused: a strip
+     above the game makes the page one strip taller than the window. Swiping the
+     strip up scrolls the page, and Safari and Kiwix then hide their bars. The
+     game below fills exactly the window height (--game-h), and the canvas keeps
+     touch-action: none, so card drags never scroll the page. */
+  #fsstrip { display: none; }
+  html.fs-scroll { height: auto; overflow-x: hidden; overflow-y: auto; scroll-snap-type: y mandatory;
+    scrollbar-width: none; touch-action: pan-y; }
+  html.fs-scroll::-webkit-scrollbar { display: none; }
+  html.fs-scroll body { height: auto; overflow: visible; touch-action: pan-y;
+    min-height: calc(var(--strip-h) + var(--game-h)); }
+  html.fs-scroll #fsstrip { display: flex; position: absolute; left: 0; top: 0; right: 0; height: var(--strip-h);
+    align-items: center; justify-content: center; gap: 8px; box-sizing: border-box;
+    padding: 0 calc(env(safe-area-inset-right, 0px) + 46px) 0 calc(env(safe-area-inset-left, 0px) + 46px);
+    background: #111; color: #999; font: 13px -apple-system, system-ui, sans-serif; touch-action: pan-y;
+    scroll-snap-align: start; cursor: pointer; }
+  html.fs-scroll #fsstrip svg { width: 18px; height: 18px; flex: none; fill: none; stroke: currentColor;
+    stroke-width: 2.4; stroke-linecap: round; stroke-linejoin: round; }
+  html.fs-scroll #canvas { position: absolute; top: var(--strip-h); width: 100% !important;
+    height: var(--game-h) !important; scroll-snap-align: start; }
