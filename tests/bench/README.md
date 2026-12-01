@@ -42,6 +42,33 @@ script then falls back to the newest `chromium_headless_shell-*` in
 `~/Library/Caches/ms-playwright`. The table header names the executable,
 Chromium version, flags and WebGL renderer.
 
+## Fast iteration
+
+A measured load takes about 65 s, and about 18 s of it is the scripted splash
+and the fixed menu waits. Two things make the loop short enough to try several
+changes in a row.
+
+- `--fast-start` adds `tests/fast_start.lua`, the switch the scenario suite
+  uses. The page reaches the menu in about 1 s instead of 19 s. Load times stop
+  being comparable with `RESULTS.md`, so use it for round-frame work only.
+- A short `BENCH_CFG` samples for less time. Bake it into the build:
+  `--extra-lua tests/bench/bench.lua --append-main "BENCH_CFG={settle=0.3,window=1.5,play_window=0.4} require('bench')"`.
+  One load then takes about 13 s.
+
+One driver invocation (browser start, service worker, warm-up load and one
+measured load) takes about 35 s with both.
+
+Round-frame noise between loads is about 0.3 ms at the median, which hides
+smaller changes. `abfunc.lua` measures the change itself: it runs two
+implementations of one function on alternating frames of a single load, so both
+see the same cards and the same clock, and prints the per-frame cost of each.
+See its header for the commands and the `Card:draw` pair it registers.
+
+For a whole-frame comparison of two builds, build both with the switches above
+and alternate them: `run_bench.py --web BUILD --runs 3` for each, in the order
+A, B, A, B, and compare the medians. One browser start covers each invocation,
+so a six-load pair takes about three minutes.
+
 ## What one load does
 
 1. Before the first load, the script installs the service worker, so every load
@@ -112,6 +139,8 @@ iPhone. Use them to compare builds on the same machine, not as phone numbers.
   `<marker> PASS`) in a web build in headless Chromium. See its docstring.
 - `unlock_test.lua`: an in-game test that Paperback unlocks still fire with the
   check_for_unlock cache on. Run it with `selftest_web.py --marker UNLOCKTEST`.
+- `abfunc.lua`: paired in-load A/B for one draw function, used when a change is
+  smaller than load-to-load noise. See "Fast iteration".
 - `frameprof.lua`: a wall-clock profiler for round frames. Add it with
   `--extra-lua tests/bench/frameprof.lua`. At the main menu it wraps about 3000
   Lua functions (class methods, `G.FUNCS`, the SMODS, JokerDisplay,

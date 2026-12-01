@@ -3,9 +3,9 @@
 -- functions/misc_functions.lua, and before love.load (mods load there):
 --   require("lovely_bake.perf_shims")
 -- The string.format, copy_table, text drawable, nuGC, SMODS enhancement/eval,
--- Moveable, HUD_blind_debuff and Handy merge shims preserve gameplay results;
--- only the CPU/GC cost changes. The check_for_unlock cache may delay an unlock
--- by up to half a second (approved by the user). Tests:
+-- SMODS Card:draw dispatch, Moveable, HUD_blind_debuff and Handy merge shims
+-- preserve gameplay results; only the CPU/GC cost changes. The check_for_unlock
+-- cache may delay an unlock by up to half a second (approved by the user). Tests:
 -- luajit tests/bench/perf_shims_check.lua, tests/bench/unlock_test.lua and
 -- tests/bench/text_reuse_test.lua.
 if rawget(_G, "jit") or rawget(_G, "__LOVELY_BAKE_PERF_SHIMS") then return end
@@ -1086,6 +1086,130 @@ do
 	M.install_moveable = install
 end
 
+-- SMODS Card:draw DrawStep plan ----------------------------------------------
+-- smods' Card:draw (src/card_draw.lua) loops over SMODS.DrawStep.obj_buffer and
+-- calls DrawStep:check_conditions for every step, then the step's func. Each
+-- check_conditions is a Lua method call that looks up the layer and walks the
+-- step's conditions table, which walks again through check_individual_condition
+-- for the three built-in keys. A round draws 32 cards per frame over 28 steps
+-- with the current mod set: about 900 method calls per frame just to decide
+-- what to draw.
+-- Here Card:draw runs the same steps in the same order and calls the same func,
+-- but resolves each step once, per layer:
+--   kind 0: no conditions, so the step runs as soon as its layer matches;
+--   kind 1: only the built-in vortex/facing/front_hidden keys, compared inline;
+--   kind 2: anything else (mod conditions, an overridden check_conditions or
+--           check_individual_condition), which calls the original method.
+-- A condition key that is not one of the three built-ins also falls back to the
+-- original method, so a table changed after install still behaves as before.
+-- Plans are rebuilt when the registered step count changes, so steps added after
+-- load are picked up. Steps' layers, conditions and methods are read at
+-- registration time by smods and the mods, before this installs.
+do
+	local next, type = next, type
+
+	local function install(C_tbl, S_tbl)
+		local custom = C_tbl ~= nil or S_tbl ~= nil
+		if not custom and M.draw_plan then return M.draw_plan end
+		local C = C_tbl or rawget(_G, "Card")
+		local S = S_tbl or rawget(_G, "SMODS")
+		if type(C) ~= "table" or type(S) ~= "table" then return nil end
+		local cls, steps = S.DrawStep, S.DrawSteps
+		if type(cls) ~= "table" or type(steps) ~= "table" or type(cls.obj_buffer) ~= "table" then return nil end
+		local buf = cls.obj_buffer
+		local base_cc, base_cic = cls.check_conditions, cls.check_individual_condition
+		local raw_draw = C.draw
+		if type(base_cc) ~= "function" or type(base_cic) ~= "function" or type(raw_draw) ~= "function" then
+			return nil
+		end
+
+		local stats = { calls = 0, plans = 0 }
+		local plans, plan_n = {}, {}
+
+		local function build(layer)
+			stats.plans = stats.plans + 1
+			local plan, n = {}, 0
+			for i = 1, #buf do
+				local step = steps[buf[i]]
+				if type(step) == "table" then
+					-- A step that overrides check_conditions may ignore the layer
+					-- test inside it, so it is evaluated for every layer, as smods
+					-- does. Everything else is filtered by layer here.
+					local kind
+					if step.check_conditions ~= base_cc then
+						kind = 2
+					elseif not step.layers[layer] then
+						kind = nil
+					elseif next(step.conditions) == nil then
+						kind = 0
+					elseif step.check_individual_condition == base_cic then
+						kind = 1
+					else
+						kind = 2
+					end
+					if kind then
+						n = n + 2
+						plan[n - 1], plan[n] = step, kind
+					end
+				end
+			end
+			plans[layer], plan_n[layer] = plan, #buf
+			return plan
+		end
+
+		local function fast_draw(self, layer)
+			layer = layer or "both"
+			self.hover_tilt = 1
+			if not self.states.visible then return end
+			local plan = plans[layer]
+			if not plan or plan_n[layer] ~= #buf then plan = build(layer) end
+			stats.calls = stats.calls + 1
+			local i = 1
+			while i <= #plan do
+				local step = plan[i]
+				local kind = plan[i + 1]
+				i = i + 2
+				if kind == 0 then
+					step.func(self, layer)
+				elseif kind == 1 then
+					local cond = step.conditions
+					local ok = true
+					for ck, cv in next, cond do
+						if ck == "facing" then
+							if self.sprite_facing ~= cv then ok = false break end
+						elseif ck == "vortex" then
+							local vv = self.vortex
+							if (not not vv) ~= cv then ok = false break end
+						elseif ck == "front_hidden" then
+							local vv = self.front_hidden
+							if (not not vv) ~= cv then ok = false break end
+						else
+							ok = step:check_conditions(self, layer)
+							break
+						end
+					end
+					if ok then
+						step.func(self, layer)
+					end
+				else
+					if step:check_conditions(self, layer) then
+						step.func(self, layer)
+					end
+				end
+			end
+		end
+
+		if not custom then
+			M.raw_card_draw = raw_draw
+			M.fast_card_draw = fast_draw
+			M.draw_plan = stats
+		end
+		C.draw = fast_draw
+		return stats, fast_draw
+	end
+	M.install_draw_plan = install
+end
+
 -- G.FUNCS.HUD_blind_debuff dirty guard ----------------------------------------
 -- SMODS' G.FUNCS.HUD_blind_debuff (src/overrides.lua:9-47) calls
 -- e.UIBox:recalculate() on every frame even when nothing in the blind debuff
@@ -1250,6 +1374,7 @@ do
 			M.install_nugc()
 			M.install_smods_enh()
 			M.install_moveable()
+			M.install_draw_plan()
 			M.install_hud_blind_debuff()
 			M.install_handy_merge()
 			return ...

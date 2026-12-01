@@ -263,7 +263,9 @@ end
 G = Game()
 
 local load_atlases
+local mt_in_load
 function love.load()
+	mt_in_load = getmetatable(Game)
 	now = 11.25
 	boot_timer("a", "b", 0.5)
 	if load_atlases then load_atlases() end
@@ -447,6 +449,9 @@ boot_timer = function(label, nxt, progress)
 end
 local load_ret = love.load()
 check("love.load return preserved", load_ret, "loaded")
+check("Game proxy installed during love.load", mt_in_load ~= nil and mt_in_load ~= Object, true)
+check("Game metatable restored after love.load", getmetatable(Game), Object)
+check("set_render_settings kept as a real Game field", type(rawget(Game, "set_render_settings")), "function")
 check("boot_timer bench wrapper still ran", #bench_phases == 2 and bench_phases[1] == "b" and bench_phases[2] == "c", true)
 check("boot_timer skipped GL draws during love.load", boot_draws, 0)
 check("boot_timer updated G.ARGS.bt", G.ARGS.bt, 12.50)

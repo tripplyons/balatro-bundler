@@ -143,8 +143,10 @@ During a round, the renderer batches ordinary text, skips redundant shader
 changes, and draws the last screen effect directly to the screen when
 antialiasing does not need a separate canvas. The Lua runtime reuses text
 objects, caches repeated enhancement lookups, and stops incremental garbage
-collection when a cycle completes. The existing `min_hand_size` unlock check
-can take up to 0.5 seconds to report an unlock.
+collection when a cycle completes. Card draw resolves SMODS' draw steps once
+per layer, and the startup metatable proxy leaves the `Game` class once mods
+finish loading. The existing `min_hand_size` unlock check can take up to
+0.5 seconds to report an unlock.
 
 Three alternating before-and-after pairs on an M3 Max produced the following
 medians in headless Chromium 156 with ANGLE Metal at 844×390 CSS pixels and

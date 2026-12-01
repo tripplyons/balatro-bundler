@@ -1,5 +1,142 @@
 # Web bundle benchmark results
 
+## December 1 round-frame draw dispatch and a post-load metatable
+
+This pass profiled round frames at `e7aa983` and removed two per-frame costs
+that the profile supported: the SMODS `Card:draw` DrawStep condition calls, and
+the `Game` class metatable proxy that `load_shims.lua` left installed for the
+rest of the session. Round frame CPU work fell 0.245 ms, from 5.135 to 4.890 ms
+at the median of six loads each, alternated in one browser (a paired in-load
+measurement puts the draw part alone at 0.185 ms).
+
+### Where the round frame went
+
+`--hotspots` on HEAD, 120 round frames, 32 cards drawn per frame (median per
+frame; call counts are per frame):
+
+| Function | ms | calls |
+| --- | --- | --- |
+| `Game:update` | 2.464 | 1 |
+| `love.update` | 2.537 | 1 |
+| `love.draw` | 2.370 | 1 |
+| `CardArea:draw` | 1.060 | 7 |
+| `Card:draw` | 1.054 | 32 |
+| `Moveable:move` | 0.938 | 514 |
+| `nuGC` | 0.342 | 1 |
+| `SMODS.calculate_context` | 0.301 | 9.8 |
+| `CardArea:handle_card_limit` | 0.167 | 7 |
+| `check_for_unlock` | 0.153 | 1 |
+| `eval_card` | 0.133 | 78.7 |
+| `Card:update` | 0.101 | 53 |
+| `Card:get_id` | 0.100 | 13.3 |
+
+`Card:draw` is SMODS' loop over `SMODS.DrawStep.obj_buffer` (28 steps with the
+current mod set). It called `DrawStep:check_conditions`, a Lua method, once per
+step per card: 896 calls and returns per frame, of which 11 steps per card had
+no conditions to check and 17 had only the built-in `facing`, `vortex` and
+`front_hidden` keys.
+
+The `Game` proxy came from `load_shims.lua` section 4. It exists to catch
+SMODS' wrap of `Game.set_render_settings` while the mods load, but it stayed on
+the class afterwards, so every lookup of a name `Game` does not define went
+through a Lua `__index` function. A counting proxy over 60 round frames saw 385
+such lookups per frame, and a microbenchmark in the same load put a miss
+through the proxy at 0.091 us against 0.026 us with the plain `Object`
+metatable: 0.025 ms per frame.
+
+### Changes
+
+- `web/runtime/perf_shims.lua`: `Card:draw` now runs a per-layer plan built
+  once from `obj_buffer`. Steps without conditions run when their layer
+  matches; steps whose conditions are the three built-in keys compare them
+  inline; anything else (mod conditions, an overridden `check_conditions` or
+  `check_individual_condition`, or an unknown key appearing at runtime) calls
+  the original method. A step added after install is picked up when the
+  registered step count changes. `perf_shims_check.lua` compares the whole
+  sequence of step funcs, arguments included, against smods' loop.
+- `web/runtime/load_shims.lua`: the proxy now stores the final
+  `set_render_settings` wrapper as a plain field and restores the original
+  metatable when the game's `love.load` returns. Lazy atlas loading, which the
+  wrapper drives, is unchanged; `load_shims_check.lua` asserts the proxy is
+  installed during `love.load` and gone after it.
+
+### Measurement
+
+Load-to-load noise in this browser is about 0.3 ms per round frame at the
+median, which is larger than either change, so the primary evidence is a paired
+measurement: `tests/bench/abfunc.lua` runs both implementations on alternating
+frames of the same load.
+
+Paired in-load, one load, 60 frame pairs, 32 `Card:draw` calls per frame:
+
+| Variant | mean ms/frame | median ms/frame |
+| --- | --- | --- |
+| smods `Card:draw` | 1.108 | 1.120 |
+| `DrawStep` plan | 0.924 | 0.935 |
+| delta | -0.185 | -0.185 |
+
+A second load with the same probe gave -0.180 ms mean (-16.5%). The per-call
+clock reads inflate both variants equally (the hotspot run reports 1.054 ms
+without them); the delta is what the change is worth.
+
+Cross-load check, two builds (HEAD and the change), fast-start, 1.5 s sampling
+windows, six loads each alternated in one browser:
+
+| Metric | HEAD | change | delta |
+| --- | --- | --- | --- |
+| Round frame CPU work, median (ms) | 5.135 | 4.890 | -0.245 (-4.8%) |
+| Round frame CPU work, p95 (ms) | 7.285 | 6.950 | -0.335 |
+| Round `love.draw`, median (ms) | 2.480 | 2.330 | -0.150 |
+| Round `love.update`, median (ms) | 2.380 | 2.310 | -0.070 |
+| Round frame interval, median (ms) | 23.560 | 23.695 | +0.135 |
+| Round load-to-load stdev (ms) | 0.251 | 0.125 | |
+
+The draw delta matches the paired measurement; the `love.update` delta is the
+metatable change plus noise. The frame interval did not move, which is expected
+while the frame stays GPU- and compositor-bound (see the November 27 notes).
+
+### Checks
+
+`luajit tests/bench/perf_shims_check.lua` and
+`luajit tests/bench/load_shims_check.lua` pass. The seven-scenario browser
+suite (`uv run --python 3.12 tests/scenario/run.py`) passed 7 of 7 in 260 s on
+the change, and round loads still report a 256 MB peak wasm heap.
+
+### What is left
+
+- `Moveable:move`: 514 calls per frame. The existing shim already skips
+  settled nodes; what remains is the per-object bookkeeping (frame stamps,
+  alignment, an 18-slot change check) on card sprites whose major did not move.
+- `nuGC`: 0.342 ms is the collector's own 0.3 ms budget. Lowering it defers
+  the work; the wasm heap already sits at its 256 MB ceiling, so this needs a
+  real allocation reduction first, not a smaller budget.
+- `SMODS.calculate_context`: 9.8 calls per frame at about 30 us. Each is a
+  cache miss: `Game:update` clears the enhancement cache every frame, and
+  queries for about ten cards per frame recompute.
+- Draw work outside `CardArea`: about 1.3 ms of `love.draw` is not in any
+  wrapped function. It is immediate-mode UI plus the cost of each
+  `love.graphics` call crossing into JavaScript.
+- Startup: `love.load` is about 0.7-0.9 s. The 18 s that follows is the
+  scripted splash and the fixed menu waits, which `tests/fast_start.lua` skips
+  for tests.
+
+### Reproduce
+
+```sh
+# Profile (unchanged options from earlier sections)
+uv run --with playwright==1.64.0 python tests/bench/run_bench.py --runs 1 --hotspots
+
+# Paired in-load card_draw A/B (one load, about 35 s with fast start)
+python3 web/build_pwa.py --love dist/Balatro-modded.love --out /tmp/ab \
+  --extra-lua tests/fast_start.lua --extra-lua tests/bench/bench.lua \
+  --extra-lua tests/bench/abfunc.lua \
+  --append-main "require('fast_start') ABFUNC_CFG={} require('abfunc') BENCH_CFG={settle=0.3,window=4.0,play_window=0.4} require('bench')"
+uv run --with playwright==1.64.0 python tests/bench/run_bench.py --web /tmp/ab --runs 1
+
+# The shim checks
+luajit tests/bench/perf_shims_check.lua && luajit tests/bench/load_shims_check.lua
+```
+
 ## November 29 vanilla atlas startup reuse
 
 Reusing the decoded pixels for 17 vanilla atlases cut mean `love.load` from

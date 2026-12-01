@@ -1126,6 +1126,135 @@ do
 	end
 end
 
+-- SMODS DrawStep plan: same funcs, same order, same arguments as smods' Card:draw
+do
+	local function make_env()
+		local E = { DrawSteps = {}, DrawStep = {} }
+		local cls = E.DrawStep
+		cls.obj_buffer = {}
+		cls.layers = { card = true, both = true }
+		cls.conditions = {}
+		-- Verbatim from smods src/card_draw.lua.
+		cls.check_individual_condition = function(self, card, layer, k, v)
+			if k == 'vortex' then return not not card.vortex == v end
+			if k == 'facing' then return card.sprite_facing == v end
+			if k == 'front_hidden' then return not not card.front_hidden == v end
+			return true
+		end
+		cls.check_conditions = function(self, card, layer)
+			if not self.layers[layer] then return end
+			for k, v in pairs(self.conditions) do
+				if not self:check_individual_condition(card, layer, k, v) then return end
+			end
+			return true
+		end
+		return E
+	end
+
+	local function register(E, key, conditions, layers)
+		local step = setmetatable({
+			key = key,
+			conditions = conditions or {},
+			layers = layers or { both = true, card = true },
+		}, { __index = E.DrawStep })
+		E.DrawSteps[key] = step
+		E.DrawStep.obj_buffer[#E.DrawStep.obj_buffer + 1] = key
+		return step
+	end
+
+	-- Verbatim from smods src/card_draw.lua.
+	local function smods_draw(E)
+		return function(self, layer)
+			layer = layer or 'both'
+			self.hover_tilt = 1
+			if not self.states.visible then return end
+			for _, k in ipairs(E.DrawStep.obj_buffer) do
+				if E.DrawSteps[k]:check_conditions(self, layer) then E.DrawSteps[k].func(self, layer) end
+			end
+		end
+	end
+
+	local function build()
+		local E = make_env()
+		register(E, "a_empty")
+		register(E, "b_facing_front", { facing = "front" })
+		register(E, "c_facing_back", { facing = "back" })
+		register(E, "d_vortex", { vortex = true })
+		register(E, "e_not_vortex", { vortex = false })
+		register(E, "f_front_hidden", { front_hidden = true })
+		register(E, "g_mixed", { facing = "front", vortex = false, front_hidden = false })
+		register(E, "h_card_only", {}, { card = true })
+		register(E, "i_shadow_only", { facing = "front" }, { shadow = true })
+		register(E, "j_unknown_key", { not_a_builtin = true })
+		local cic = register(E, "k_custom_cic", { facing = "front" })
+		cic.check_individual_condition = function(self, card, layer, k, v) return card.id % 2 == 0 end
+		local cc = register(E, "l_custom_cc", { facing = "front" })
+		cc.check_conditions = function(self, card, layer) return card.id ~= 1 end
+		return E
+	end
+
+	local cards = {
+		{ id = 1, states = { visible = true }, sprite_facing = "front", vortex = false },
+		{ id = 2, states = { visible = true }, sprite_facing = "back", vortex = true },
+		{ id = 3, states = { visible = true }, sprite_facing = "front", vortex = true, front_hidden = true },
+		{ id = 4, states = { visible = false }, sprite_facing = "front", vortex = false },
+	}
+
+	-- Run every card through every layer and record the step funcs that ran.
+	local function run(E, install)
+		local log = {}
+		for k, step in pairs(E.DrawSteps) do
+			step.func = function(card, layer)
+				log[#log + 1] = k .. " " .. tostring(layer) .. " " .. tostring(card.id)
+			end
+		end
+		local Card = { draw = smods_draw(E) }
+		if install then
+			local ret = install(Card, E)
+			assert(type(ret) == "table", "draw plan install returned nothing")
+		end
+		for _, card in ipairs(cards) do
+			for _, layer in ipairs({ "both", "card", "shadow" }) do Card.draw(card, layer) end
+			Card.draw(card)
+		end
+		return Card, table.concat(log, ",")
+	end
+
+	local CardOrig, expected = run(build())
+	local CardFast, got = run(build(), S.install_draw_plan)
+	check("draw plan: same steps in the same order as smods Card:draw", got, expected)
+	check("draw plan: drew a realistic number of steps", expected:find("a_empty both 1") ~= nil, true)
+
+	-- A change to a card's state still changes which steps run.
+	cards[1].sprite_facing = "back"
+	cards[2].vortex = false
+	local _, exp_changed = run(build())
+	local _, got_changed = run(build(), S.install_draw_plan)
+	check("draw plan: state changes handled", got_changed, exp_changed)
+	cards[1].sprite_facing = "front"
+	cards[2].vortex = true
+
+	-- A step registered after install is picked up on the next draw.
+	local E_fast = build()
+	local CardFast2 = run(E_fast, S.install_draw_plan)
+	register(E_fast, "z_late", { facing = "back" })
+	local E_late = build()
+	register(E_late, "z_late", { facing = "back" })
+	local _, exp_late = run(E_late)
+	local _, got_late = (function()
+		local log = {}
+		for k, step in pairs(E_fast.DrawSteps) do
+			step.func = function(card, layer) log[#log + 1] = k .. " " .. tostring(layer) .. " " .. tostring(card.id) end
+		end
+		for _, card in ipairs(cards) do
+			for _, layer in ipairs({ "both", "card", "shadow" }) do CardFast2.draw(card, layer) end
+			CardFast2.draw(card)
+		end
+		return CardFast2, table.concat(log, ",")
+	end)()
+	check("draw plan: step added after install is picked up", got_late, exp_late)
+end
+
 -- Rough timing under LuaJIT (the web build runs PUC Lua, so only the ratio hints).
 local clock = os.clock
 local tbl = { m_steel = true }

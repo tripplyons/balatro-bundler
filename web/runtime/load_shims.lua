@@ -600,6 +600,26 @@ do
 			setmetatable(proxy_mt, orig_mt)
 		end
 		setmetatable(Game, proxy_mt)
+
+		-- The proxy exists only to catch SMODS's wrap of set_render_settings
+		-- while the mods load inside love.load. Leaving it on Game puts an
+		-- __index function call on every read of a name Game does not define
+		-- for the whole session. After the game's love.load returns, store the
+		-- final wrapper directly on Game and restore the original metatable.
+		local function finish_proxy()
+			if getmetatable(Game) ~= proxy_mt then return end
+			rawset(Game, "set_render_settings", current_srs)
+			setmetatable(Game, orig_mt)
+		end
+		local raw_load = love and love.load
+		if type(raw_load) == "function" then
+			love.load = function(...)
+				local res = { pcall(raw_load, ...) }
+				finish_proxy()
+				if not res[1] then error(res[2], 0) end
+				return unpack(res, 2, table.maxn(res))
+			end
+		end
 	end
 end
 
