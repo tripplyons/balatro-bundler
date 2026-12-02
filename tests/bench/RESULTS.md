@@ -1,5 +1,56 @@
 # Web bundle benchmark results
 
+## December 1 settled-major snapshot and glue inlining
+
+A second profiling pass at `4ac6ccf` looked at what `Moveable:move` still does
+for nodes that are not moving. Two pieces of that work change nothing:
+
+- A settled major's 18-slot `_ps_m` snapshot already matches its live rect, yet
+  the shim wrote all 13 T/VT slots back on every frame. The comparison that
+  proves they match runs immediately above the writes. The writes are skipped
+  when the comparison passes; `room_w` is still stored, because the parallax
+  branch above can change it without touching the rect.
+- `Moveable:glue_to_major` is a four-line assignment of the major's transform
+  into the glued node, but the shim called it through the class metatable 158
+  times per frame. The body is inlined when `glue_to_major` is still the base
+  method; an overridden method still goes through the call.
+
+Both are position-identical by construction, not by tolerance: the skipped
+writes store values the preceding comparison just proved equal, and the inlined
+glue uses the same arithmetic in the same order.
+
+Measurement, paired in one load on 145 settled majors (`mvab` probe, min of
+eight blocks of 120 simulated frames each):
+
+| Arm | ms per frame |
+| --- | --- |
+| resnapshot every frame (`4ac6ccf`) | 0.1876 |
+| skip identical writes | 0.1656 |
+
+The glue microbench in the same load put the call at 0.373 us and the inlined
+body at 0.269 us, 0.016 ms over 158 calls. Together 0.038 ms, about 0.8% of the
+4.890 ms round frame. That is below the 0.3 ms cross-load noise, so the figures
+above are the evidence; a cross-load comparison cannot show this.
+
+`perf_shims_check.lua` diffs the shim's transform snapshots against the
+unshimmed class over a scripted move sequence and still reports
+`stationary skips=57/60`, so the skip path is entered as before. The seven
+scenario suite runs pass.
+
+### Rejected on measurement
+
+- Inlining `Moveable:lr_clamp` into `move`: it ran 0 times in 60 settled
+  frames. No node in a round has `alignment.lr_clamp`. Dead code either way.
+- A longer lifetime for `SMODS.enh_cache`: `compute_enhancements` runs one full
+  `SMODS.calculate_context` per uncached card per frame (8 calls and about
+  0.29 ms), all for distinct cards, and the only clear site is
+  `game.lua:2591`, once per `Game:update`. The set it builds depends on live
+  joker state, so keeping it longer would change what a card scores.
+- Batching `Particles:draw`: 0.148 ms per frame for three systems holding 67
+  particles. Not worth the visual risk.
+- The `check_for_unlock` cache already collapses 441 calls into 23 real runs
+  over 60 frames.
+
 ## December 1 round-frame draw dispatch and a post-load metatable
 
 This pass profiled round frames at `e7aa983` and removed two per-frame costs

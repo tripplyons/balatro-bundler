@@ -709,14 +709,18 @@ end
 do
 	local string_find = string.find
 
-	local function install(Moveable_tbl)
+	local function install(Moveable_tbl, opts)
 		local custom = Moveable_tbl ~= nil
-		if not custom and M.moveable then return M.moveable end
+		if not custom and M.moveable and type(opts) ~= "table" then return M.moveable end
 		local MV = Moveable_tbl or rawget(_G, "Moveable")
 		if type(MV) ~= "table" or type(MV.move) ~= "function" or type(MV.align_to_major) ~= "function" then
 			return nil
 		end
+		-- A settled major's _ps_m snapshot already equals its live rect, so the
+		-- 13 unconditional stores are dead work. Last write wins is identical.
+		local resnapshot_stationary = type(opts) == "table" and opts.resnapshot_stationary == true
 
+		local raw_glue_to_major = MV.glue_to_major
 		local raw_move_juice = MV.move_juice
 		local raw_move_xy = MV.move_xy
 		local raw_move_r = MV.move_r
@@ -891,7 +895,26 @@ do
 			local role = self.role
 			local rtype = role.role_type
 			if rtype == "Glued" then
-				if role.major then self:glue_to_major(role.major) end
+				local major = role.major
+				if major then
+					if self.glue_to_major ~= raw_glue_to_major then
+						self:glue_to_major(major)
+					else
+						-- Moveable:glue_to_major inlined; self.T is the major's
+						-- own T by then, so the centering term uses mT.w.
+						local mT, mVT = major.T, major.VT
+						local VT = self.VT
+						self.T = mT
+						VT.x = mVT.x + (0.5 * (1 - mVT.w / mT.w) * mT.w)
+						VT.y = mVT.y
+						VT.w = mVT.w
+						VT.h = mVT.h
+						VT.r = mVT.r
+						VT.scale = mVT.scale
+						self.pinch = major.pinch
+						self.shadow_parrallax = major.shadow_parrallax
+					end
+				end
 			elseif rtype == "Minor" and role.major then
 				local major = role.major
 				if major.FRAME.MOVE < gframe then major:move(dt) end
@@ -1056,15 +1079,22 @@ do
 						self.shadow_parrallax.x = (T.x + T.w * 0.5 - hw) / hw * 1.5
 					end
 				end
-				st[1], st[2], st[3], st[4] = T.x, T.y, T.w, T.h
-				st[5], st[6] = T.r, T.scale
-				st[7], st[8], st[9], st[10] = VT.x, VT.y, VT.w, VT.h
-				st[11], st[12] = VT.r, VT.scale
-				st[13] = room_w
-				if self.STATIONARY then
+				if self.STATIONARY and not resnapshot_stationary then
+					-- Every compared slot still equals the live rect; only
+					-- room_w can be stale after the parallax branch above.
+					if st[13] ~= room_w then st[13] = room_w end
 					stats.major_stationary = stats.major_stationary + 1
 				else
-					stats.major_moving = stats.major_moving + 1
+					st[1], st[2], st[3], st[4] = T.x, T.y, T.w, T.h
+					st[5], st[6] = T.r, T.scale
+					st[7], st[8], st[9], st[10] = VT.x, VT.y, VT.w, VT.h
+					st[11], st[12] = VT.r, VT.scale
+					st[13] = room_w
+					if self.STATIONARY then
+						stats.major_stationary = stats.major_stationary + 1
+					else
+						stats.major_moving = stats.major_moving + 1
+					end
 				end
 			end
 
