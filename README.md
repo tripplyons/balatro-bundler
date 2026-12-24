@@ -23,6 +23,16 @@ file is newer than the dump. `--allow-stale-dump` overrides that check.
 Other options: `--out PATH`, `--identity NAME` (save folder name, default
 `Balatro`), `--mods-dir`, `--game-dir`.
 
+## Mobile UI and touch controls
+
+Every output (.love, web app, and .zim) uses the game's mobile settings,
+whatever system it runs on: larger card text, no Quit button, and no Video
+settings tab. A mouse works like a finger: press and hold a card to read it,
+click to select, drag to move. `MOBILE_PATCHES` in `build_love.py` sets this.
+
+The desktop game files do not include the drag-to-buy, drag-to-sell, and
+drag-to-use areas of the official phone app, so the bundles do not have them.
+
 ## Install on the phone
 
 - Android: install LÖVE 11.5 for Android, copy the .love to the phone, and

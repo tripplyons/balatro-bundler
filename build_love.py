@@ -41,8 +41,31 @@ SKIP_PARTS = {".git", ".github", ".vscode", ".idea", "__MACOSX", ".DS_Store"}
 BOOT_LINE = 'require("lovely_bake.boot") '
 
 # Applied after the dump. smods already carries the other mobile fixes
-# (landscape, touch text input, Android/iOS flags in globals.lua).
+# (landscape, touch text input). Its mobile flags in globals.lua only cover
+# Android and iOS; love.js reports "Web", so turn them on everywhere. The
+# controller patch keeps touch controls on for mouse events too (love.js can
+# send mouse moves on phones, and key presses select the mouse), but leaves a
+# real mouse cursor visible.
 MOBILE_PATCHES = {
+    "globals.lua": [
+        (
+            "if love.system.getOS() == 'Android' or love.system.getOS() == 'iOS' then",
+            "if true then -- every bundle uses the mobile UI",
+        ),
+    ],
+    "engine/controller.lua": [
+        ("    touch = false,\n", "    touch = true,\n"),
+        ("    mouse = true,\n", "    mouse = false,\n"),
+        (
+            "function Controller:set_HID_flags(HID_type, button)",
+            "function Controller:set_HID_flags(HID_type, button) "
+            "local real_mouse = HID_type == 'mouse'; if real_mouse then HID_type = 'touch' end",
+        ),
+        (
+            "        if self.HID.mouse then \n            love.mouse.setVisible(true)",
+            "        if real_mouse then \n            love.mouse.setVisible(true)",
+        ),
+    ],
     "main.lua": [
         (
             "G.FPS_CAP = G.FPS_CAP or 500",
