@@ -29,7 +29,7 @@ the main menu between them. When a scenario crashes or hangs, the runner
 records it, saves a screenshot and the game log, and loads a fresh page with
 the scenarios after it.
 
-Scenarios (see scenario.lua): menus, packs, shop, consumables, boss, gameover,
+Scenarios (see scenario.lua): menus, packs, shop, consumables, drag, boss, gameover,
 and crash. "crash" calls error() on purpose and passes when the game's
 "Oops! The game crashed" screen appears with no page error after it (love.js
 used to throw "TypeError ... _alSourceStopv" while stopping audio there).
@@ -54,7 +54,7 @@ from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
-ALL = ["menus", "packs", "shop", "consumables", "boss", "gameover", "crash"]
+ALL = ["menus", "packs", "shop", "consumables", "drag", "boss", "gameover", "crash"]
 # Seconds a scenario may take, from its "begin" line.
 BUDGET = {"packs": 1200, "menus": 300}
 DEFAULT_BUDGET = 300
@@ -140,6 +140,7 @@ class Load:
         self.cur = None          # scenario that is running
         self.last_out = time.monotonic()
         self.renderer_crashed = False
+        self.cdp, self.finger = None, None
         p = self.page
         p.on("console", self.on_console)
         p.on("pageerror", lambda e: self.events.append(("pageerror", self.cur, f"{e.name}: {e.message}\n{e.stack or ''}")))
@@ -165,6 +166,24 @@ class Load:
             del self.lines[:2000]
         if "Oops! The game crashed" in t:
             self.events.append(("oops", self.cur, t))
+
+    def touch(self, kind, x, y):
+        """Send a finger press, move, or release, as the "drag" scenario asks."""
+        if self.cdp is None:
+            self.cdp = self.ctx.new_cdp_session(self.page)
+            self.finger = (x, y)
+        def send(typ, *pts):
+            self.cdp.send("Input.dispatchTouchEvent", {"type": typ, "touchPoints": [{"x": px, "y": py} for px, py in pts]})
+        if kind == "down":
+            send("touchStart", (x, y))
+        elif kind == "move":
+            x0, y0 = self.finger
+            for i in range(1, 9):
+                send("touchMove", (x0 + (x - x0) * i / 8, y0 + (y - y0) * i / 8))
+                self.page.wait_for_timeout(16)
+        else:
+            send("touchEnd")
+        self.finger = (x, y)
 
     def scen_lines(self):
         return self.scen
@@ -231,7 +250,11 @@ def run_load(browser, url, scens, out: Path, n: int, results: dict):
                 kind = parts[1] if len(parts) > 1 else ""
                 if kind not in ("hb",):
                     log("   " + " ".join(parts[1:])[:300])
-                if kind == "menu-ready":
+                if kind == "touch":
+                    L.touch(parts[2], float(parts[3]), float(parts[4]))
+                elif kind == "shot":
+                    L.page.screenshot(path=str(out / f"{L.cur}-{re.sub(r'[^A-Za-z0-9_-]+', '_', parts[2])}.png"))
+                elif kind == "menu-ready":
                     ready = True
                 elif kind == "begin":
                     L.cur, begun_at = parts[2], now

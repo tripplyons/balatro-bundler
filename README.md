@@ -30,8 +30,19 @@ whatever system it runs on: larger card text, no Quit button, and no Video
 settings tab. A mouse works like a finger: press and hold a card to read it,
 click to select, drag to move. `MOBILE_PATCHES` in `build_love.py` sets this.
 
-The desktop game files do not include the drag-to-buy, drag-to-sell, and
-drag-to-use areas of the official phone app, so the bundles do not have them.
+Drag a card to buy, sell, redeem, open, select, or use it: the matching areas
+appear while you hold it. The buttons still work too. The areas come from
+[Sticky Fingers](https://github.com/eramdam/sticky-fingers), a port of the
+official phone app's code. The first build needs a network connection: it
+fetches one pinned commit into `.cache/` (the mod has no license, so this
+repository does not include it) and adds it to the bundle, not to your desktop
+Mods folder. If a drag mod is already in your Mods folder, the build uses that
+one. `--no-drag-areas` leaves the areas out. `runtime/drag_areas.lua` adds the
+packs whose cards can be kept, which the mod does not handle.
+
+Jokers sell on the right side, above the deck. The phone app's place is over
+the consumables; to use that, turn on Mods > Sticky Fingers > Config >
+"Vanilla Joker sell target".
 
 ## Install on the phone
 

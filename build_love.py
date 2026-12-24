@@ -25,6 +25,7 @@ import signal
 import subprocess
 import sys
 import re
+import tempfile
 import time
 import tomllib
 import zipfile
@@ -75,6 +76,14 @@ MOBILE_PATCHES = {
         ),
     ],
 }
+
+# Drag areas to buy, sell, and use cards, ported from the official phone app.
+# The mod has no license, so it is not stored in this repository: the build
+# fetches this commit once into .cache/ and adds it to the bundle only. The
+# desktop game's Mods folder stays as it is.
+DRAG_MOD_URL = "https://github.com/eramdam/sticky-fingers.git"
+DRAG_MOD_COMMIT = "4a73d330ccf6c1684d63292148db2745eaf368a6"
+DRAG_MOD_IDS = {"eramdam.sticky-fingers", "Bmdragparts"}
 
 
 def log(msg: str) -> None:
@@ -320,6 +329,28 @@ def mod_ids(mods: list[Path]) -> dict[str, Path]:
     return ids
 
 
+def drag_mod() -> Path:
+    """Folder with the pinned Sticky Fingers commit, fetched on the first build."""
+    dest = SCRIPT_DIR / ".cache" / DRAG_MOD_COMMIT[:12] / "sticky-fingers"
+    if dest.is_dir():
+        return dest
+    log(f"  fetching {DRAG_MOD_URL} at {DRAG_MOD_COMMIT[:12]}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        tree = Path(tmp) / "mod"
+        for cmd in (["init", "-q", str(tree)],
+                    ["-C", str(tree), "fetch", "-q", "--depth", "1", DRAG_MOD_URL, DRAG_MOD_COMMIT],
+                    ["-C", str(tree), "checkout", "-q", DRAG_MOD_COMMIT]):
+            if subprocess.run(["git", *cmd]).returncode:
+                fail("cannot fetch the drag areas mod. Check the network, or pass --no-drag-areas.")
+        try:
+            tree.rename(dest)
+        except OSError:
+            if not dest.is_dir():  # another build may have finished first
+                raise
+    return dest
+
+
 def newest_mtime(paths) -> tuple[float, Path | None]:
     best, which = 0.0, None
     for p in paths:
@@ -409,6 +440,8 @@ def main() -> None:
                     help="launch the modded game through Lovely first to regenerate Mods/lovely/dump")
     ap.add_argument("--allow-stale-dump", action="store_true",
                     help="build even if mod files are newer than the dump")
+    ap.add_argument("--no-drag-areas", action="store_true",
+                    help="leave out the drag areas to buy, sell, and use cards")
     ap.add_argument("--refresh-timeout", type=float, default=180)
     args = ap.parse_args()
 
@@ -518,6 +551,24 @@ def main() -> None:
             log(f"  baked with fallback engine: {t}")
             for n in notes:
                 log(f"  warn: {n}")
+
+    # Mods added to the bundle only are not in the dump: apply their patches here.
+    if args.no_drag_areas:
+        pass
+    elif DRAG_MOD_IDS & set(mod_ids(mods)):
+        log("  drag areas: using the drag mod from the mods folder")
+    else:
+        extra = drag_mod()
+        extra_patches = collect_patches([extra])
+        with zipfile.ZipFile(game_love) as zf:
+            for t in sorted({t for p in extra_patches for t in p["targets"]}):
+                src = game_overrides.get(t) or zf.read(t).decode("utf-8")
+                game_overrides[t], notes = bake_undumped_buffer(t, src, extra_patches)
+                if notes:
+                    fail("drag areas: " + "; ".join(notes) + ". Pass --no-drag-areas to build without them.")
+        game_overrides["functions/misc_functions.lua"] += '\nrequire("lovely_bake.drag_areas")\n'
+        mods.append(extra)
+        log("  added drag areas (Sticky Fingers)")
 
     leftovers = [n for n, t in {**game_overrides, **baked_files}.items() if str(HOME) in t]
     for n in leftovers:

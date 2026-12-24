@@ -19,7 +19,7 @@
 -- A watchdog turns runaway loops (Lua heap above 300 MB, or one frame running
 -- longer than 25 s) into a Lua error, so the game shows its crash screen with
 -- a stack trace instead of freezing the page.
-local ALL = { "menus", "packs", "shop", "consumables", "boss", "gameover" }
+local ALL = { "menus", "packs", "shop", "consumables", "drag", "boss", "gameover" }
 local say = function(...) print("SCEN", ...) end
 local now = function() return love.timer.getTime() end
 
@@ -584,6 +584,184 @@ function S.consumables()
 	step("used " .. table.concat(used, " "))
 	beat_blind(1)
 	cash_out()
+end
+
+-- Drag cards onto the buy, sell, and use areas with real touch events. The
+-- runner sends the touches ("SCEN touch down|move|up x y"), so this covers
+-- the whole path from the browser to the drop.
+local areas = {} -- areas of the current drag, by their text without the price
+local function to_px(t, fx, fy)
+	local s = G.TILESCALE * G.TILESIZE
+	return (t.x + t.w * fx + G.ROOM.T.x) * s, (t.y + t.h * fy + G.ROOM.T.y) * s
+end
+
+-- Drag card to the area labelled label (nil: drop it on empty table).
+-- expect lists every area that must show, in any order.
+local function drag(card, label, expect)
+	settle("before a drag")
+	local still = 0
+	wait_until(function() -- cards slide back after a drop
+		local near = math.abs(card.VT.x - card.T.x) < 0.05 and math.abs(card.VT.y - card.T.y) < 0.05
+		still = near and still + 1 or 0
+		return still >= 5
+	end, 10, "the card to come to rest")
+	areas = {}
+	-- Upper left of the card: hand and joker cards overlap to the right.
+	local x, y = to_px(card.VT, 0.3, 0.3)
+	step(("drag %s to %s"):format(card_name(card), label or "nowhere"))
+	say("touch", "down", x, y)
+	wait_until(function() return G.CONTROLLER.dragging.target == card and next(areas) end, 10, "drag areas")
+	frames(3)
+	local got = {}
+	for k in pairs(areas) do got[#got + 1] = k end
+	table.sort(got); table.sort(expect)
+	if table.concat(got, ",") ~= table.concat(expect, ",") then
+		fail(("areas for %s: %s, expected %s"):format(card_name(card), table.concat(got, ","), table.concat(expect, ",")))
+	end
+	local tx, ty
+	if label then tx, ty = to_px(areas[label].T, 0.5, 0.5) else tx, ty = to_px(G.ROOM.T, 0.02, 0.98) end
+	say("touch", "move", tx, ty)
+	wait_until(function()
+		local c = G.CONTROLLER.cursor_position
+		return math.abs(c.x - tx) < 3 and math.abs(c.y - ty) < 3
+	end, 10, "the finger to arrive")
+	frames(3)
+	say("shot", card_name(card) .. "-" .. (label or "nowhere"))
+	say("touch", "up", tx, ty)
+	wait_until(function() return not G.CONTROLLER.dragging.target end, 10, "the drop")
+	frames(3)
+	settle("the drop")
+end
+
+local function add_to_shop(key, cost)
+	local c = SMODS.create_card({ key = key, area = G.shop_jokers, bypass_discovery_center = true })
+	create_shop_card_ui(c, c.ability.set, G.shop_jokers)
+	G.shop_jokers:emplace(c)
+	c.cost = cost
+	settle("adding " .. key .. " to the shop")
+	return c
+end
+
+local function check(ok, what) if not ok then fail("after the drop: " .. what) end end
+
+function S.drag()
+	if not create_drag_target_from_card then fail("this build has no drag areas") end
+	local raw_drag_target = drag_target
+	local function label_of(text)
+		if type(text) ~= "table" then return text end
+		local out = {}
+		for _, l in ipairs(text) do
+			if l:sub(1, 1) ~= "$" then out[#out + 1] = l end
+		end
+		return table.concat(out, " ")
+	end
+	drag_target = function(args)
+		areas[label_of(args.text)] = args.cover
+		return raw_drag_target(args)
+	end
+	local function ml(key) return label_of(localize(key)) end
+	local BUY, BUY_USE, SELL = ml("ml_buy_target"), ml("ml_buy_and_use_target"), ml("ml_sell_target")
+	local OPEN, REDEEM = ml("ml_open_target"), ml("ml_redeem_target")
+	local USE, SELECT = localize("b_use"), localize("b_select")
+
+	start_run("SCENDRAG")
+	select_blind()
+	beat_blind(0)
+	cash_out()
+	-- Only the cards under test, so that none cover each other.
+	for i = #G.shop_jokers.cards, 1, -1 do G.shop_jokers.cards[i]:remove() end
+	G.GAME.dollars = 100
+
+	local joker = add_to_shop("j_joker", 5)
+	drag(joker, nil, { BUY })
+	check(joker.area == G.shop_jokers and G.GAME.dollars == 100, "a drop outside the areas did something")
+	joker.cost = 1000
+	drag(joker, BUY, { BUY })
+	check(joker.area == G.shop_jokers and G.GAME.dollars == 100, "bought a card that costs too much")
+	joker.cost = 5
+	drag(joker, BUY, { BUY })
+	check(joker.area == G.jokers and G.GAME.dollars == 95, "joker not bought")
+
+	local pluto = add_to_shop("c_pluto", 3)
+	local both = { BUY, BUY_USE }
+	drag(pluto, BUY, both)
+	check(pluto.area == G.consumeables, "planet not bought")
+	local level = G.GAME.hands["High Card"].level
+	drag(pluto, USE, { USE, SELL })
+	check(G.GAME.hands["High Card"].level == level + 1, "planet not used")
+	level = G.GAME.hands["Pair"].level
+	drag(add_to_shop("c_mercury", 3), BUY_USE, both)
+	check(G.GAME.hands["Pair"].level == level + 1 and #G.consumeables.cards == 0, "planet not bought and used")
+
+	local dollars = G.GAME.dollars
+	local fool = SMODS.add_card({ key = "c_hermit", area = G.consumeables })
+	settle("adding a tarot")
+	drag(fool, SELL, { USE, SELL })
+	check(#G.consumeables.cards == 0 and G.GAME.dollars == dollars + fool.sell_cost, "consumable not sold")
+	drag(joker, SELL, { SELL })
+	check(#G.jokers.cards == 0, "joker not sold")
+
+	local voucher = G.shop_vouchers.cards[1]
+	local key = voucher.config.center.key
+	drag(voucher, REDEEM, { REDEEM })
+	wait_until(function() return G.GAME.used_vouchers[key] and G.STATE == G.STATES.SHOP end, 30, "voucher redeemed")
+
+	-- Packs: open one by dragging, then pick with each kind of area.
+	local function open_pack(key)
+		local pack = G.shop_booster.cards[1]
+		if key or not pack then
+			open_free(key or "p_buffoon_normal_1")
+		else
+			drag(pack, OPEN, { OPEN })
+		end
+		wait_until(in_pack, 40, "the pack to open")
+		settle("the pack dealing")
+	end
+	open_pack()
+	G.FUNCS.skip_booster()
+	finish_pack(G.STATES.SHOP)
+
+	open_pack("p_buffoon_normal_1")
+	drag(G.pack_cards.cards[1], SELECT, { SELECT })
+	finish_pack(G.STATES.SHOP)
+	check(#G.jokers.cards == 1, "pack joker not selected")
+
+	open_pack("p_celestial_normal_1")
+	local planet = G.pack_cards.cards[1]
+	local used = G.GAME.consumeable_usage_total and G.GAME.consumeable_usage_total.all or 0
+	drag(planet, USE, { USE })
+	finish_pack(G.STATES.SHOP)
+	check(G.GAME.consumeable_usage_total.all == used + 1, "pack planet not used")
+
+	-- A pack whose cards can be kept or used (smods select_card).
+	local center = G.P_CENTERS.p_celestial_normal_1
+	local old = center.select_card
+	center.select_card = function() return "consumeables", true end
+	for _, how in ipairs({ SELECT, USE }) do
+		open_pack("p_celestial_normal_1")
+		used = G.GAME.consumeable_usage_total.all
+		local kept = #G.consumeables.cards
+		drag(G.pack_cards.cards[1], how, { SELECT, USE })
+		finish_pack(G.STATES.SHOP)
+		if how == SELECT then
+			check(#G.consumeables.cards == kept + 1 and G.GAME.consumeable_usage_total.all == used, "pack card not kept")
+		else
+			check(#G.consumeables.cards == kept and G.GAME.consumeable_usage_total.all == used + 1, "pack card not used")
+		end
+	end
+	center.select_card = old
+
+	-- The areas are cached: they must still work in a second run.
+	go_menu()
+	start_run("SCENDRAG2")
+	select_blind()
+	for _ = 1, 2 do
+		local j = SMODS.add_card({ key = "j_joker", area = G.jokers })
+		settle("adding a joker")
+		drag(j, SELL, { SELL })
+		check(#G.jokers.cards == 0, "joker not sold in the second run")
+	end
+	drag_target = raw_drag_target
 end
 
 function S.boss()

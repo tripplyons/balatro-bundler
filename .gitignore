@@ -4,6 +4,9 @@ dist/
 # Downloaded tool binaries (zimcheck, kiwix-serve)
 tests/zim/.tools/
 
+# Mods fetched by build_love.py
+.cache/
+
 # Local logs and caches
 logs/
 __pycache__/
